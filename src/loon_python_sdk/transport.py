@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 import threading
 from typing import Callable, Optional
 
+from loon_python_sdk.comms import StreamFrameDecoder
+
 try:
     import websocket
 except ImportError:
@@ -118,20 +120,31 @@ class WebSocketTransport(Transport):
 
 
 class SerialTransport(Transport):
-    """Serial UART transport communicating with ESP32 over USB-to-UART or COM port."""
+    """Serial UART transport communicating with ESP32 over USB-to-UART or COM port.
+
+    The ESP32's plain-text debug log shares this UART with the binary frames;
+    the stream is decoded with StreamFrameDecoder, and non-frame text is passed
+    line by line to on_text_line (dropped by default).
+
+    The firmware holds back its telemetry/heartbeat broadcasts on serial until it
+    has received a valid frame from the host -- Loon5Arm.start() pings to open
+    the stream.
+    """
 
     def __init__(
         self,
         port: str,
         baudrate: int = 115200,
         on_frame_received: Optional[Callable[[bytes], None]] = None,
+        on_text_line: Optional[Callable[[str], None]] = None,
     ):
         """Initialize Serial transport.
 
         Args:
             port: Serial device path (e.g. '/dev/ttyUSB0' or 'COM3').
             baudrate: Baud rate in bits/second (default: 115200).
-            on_frame_received: Callback invoked when a complete frame is reassembled.
+            on_frame_received: Callback invoked with each complete, checksum-valid frame.
+            on_text_line: Optional callback invoked with each line of ESP32 debug text.
         """
         super().__init__(on_frame_received or (lambda _: None))
         if serial is None:
@@ -141,17 +154,34 @@ class SerialTransport(Transport):
             )
         self.port = port
         self.baudrate = baudrate
-        self.ser: Optional[serial.Serial] = None
+        self.ser: Optional["serial.Serial"] = None
+        self._decoder = StreamFrameDecoder(
+            lambda frame: self.on_frame_received(frame),
+            on_text_line or (lambda _line: None),
+        )
         self._running = False
+        self._write_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
     def start(self, timeout: float = 10.0) -> None:
-        """Open the serial port and start the stream frame-parser thread.
+        """Open the serial port and start the reader thread.
 
         Args:
-            timeout: Unused timeout compatibility parameter.
+            timeout: Unused; opening a serial port doesn't wait on the device.
         """
-        self.ser = serial.Serial(self.port, self.baudrate, timeout=1.0)
+        ser = serial.Serial()
+        ser.port = self.port
+        ser.baudrate = self.baudrate
+        ser.timeout = 0.05
+        # Keep DTR/RTS deasserted: on ESP32 dev boards they're wired to EN/IO0,
+        # and toggling them on open would reset the chip.
+        ser.dtr = False
+        ser.rts = False
+        try:
+            ser.open()
+        except serial.SerialException as e:
+            raise RuntimeError(f"could not open {self.port}: {e}") from e
+        self.ser = ser
         self._running = True
         self._thread = threading.Thread(
             target=self._read_loop, daemon=True, name="SerialThread"
@@ -160,39 +190,27 @@ class SerialTransport(Transport):
         print(f"[connected] Serial on {self.port} @ {self.baudrate} baud")
 
     def _read_loop(self) -> None:
-        """Stream reader thread: synchronizes on 0x7E and extracts complete frames."""
-        while self._running and self.ser and self.ser.is_open:
+        """Reader thread: feeds every received byte to the stream decoder."""
+        while self._running and self.ser is not None and self.ser.is_open:
             try:
-                # 1. Sync on start byte (0x7E)
-                b = self.ser.read(1)
-                if not b or b[0] != 0x7E:
-                    continue
-
-                # 2. Read msg_type (1B) and size (1B)
-                header = self.ser.read(2)
-                if len(header) < 2:
-                    continue
-                size = header[1]
-
-                # 3. Read payload + checksum (size + 1 bytes)
-                rest = self.ser.read(size + 1)
-                if len(rest) < size + 1:
-                    continue
-
-                frame = bytes([0x7E]) + header + rest
-                self.on_frame_received(frame)
+                data = self.ser.read(self.ser.in_waiting or 1)
             except Exception as e:
-                if not self._running:
-                    break
-                print(f"[serial error] {e}")
+                if self._running:
+                    print(f"[serial error] {e}")
+                break
+            if data:
+                self._decoder.feed(data)
 
     def send_bytes(self, data: bytes) -> None:
-        """Send raw binary frame over open serial port."""
-        if self.ser and self.ser.is_open:
-            self.ser.write(data)
+        """Send a raw binary frame over the serial port."""
+        with self._write_lock:
+            if self.ser is not None and self.ser.is_open:
+                self.ser.write(data)
 
     def close(self) -> None:
-        """Signal read loop to terminate and close serial port."""
+        """Stop the reader thread and close the serial port."""
         self._running = False
-        if self.ser and self.ser.is_open:
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        if self.ser is not None and self.ser.is_open:
             self.ser.close()

@@ -1,4 +1,5 @@
 import threading
+import time
 from typing import Callable, Dict, List, Optional
 
 from loon_python_sdk.comms import (
@@ -8,13 +9,29 @@ from loon_python_sdk.comms import (
     pack_homing_cmd,
     pack_homing_config,
     pack_joint_angles,
+    pack_motor_current,
     pack_motor_enable,
     pack_motor_pid,
     pack_motor_position,
+    pack_motor_zero,
+    pack_pid_gains,
     pack_pose,
-    parse_motor_telemetry,
+    pack_step_test,
+    parse_ack,
+    parse_arm_telemetry,
+    parse_pid_gains,
+    parse_step_chunk,
 )
-from loon_python_sdk.enums import MotorTelemetry, MsgType
+from loon_python_sdk.enums import (
+    PID_GAIN_MAX,
+    ArmTelemetry,
+    MotorTelemetry,
+    MsgType,
+    PidGains,
+    PoseTelemetry,
+    StepResponse,
+    StepTestStatus,
+)
 from loon_python_sdk.transport import SerialTransport, Transport, WebSocketTransport
 
 
@@ -29,7 +46,8 @@ class Loon5Arm:
     def __init__(
         self,
         transport: Optional[Transport] = None,
-        on_telemetry: Optional[Callable[[List[dict]], None]] = None,
+        on_telemetry: Optional[Callable[[ArmTelemetry], None]] = None,
+        on_message: Optional[Callable[[str], None]] = None,
     ):
         """Initialize a Loon robot arm client.
 
@@ -37,22 +55,39 @@ class Loon5Arm:
             transport: The underlying communication transport (WebSocketTransport or
                 SerialTransport). If None, can be configured later or initialized via
                 factory classmethods `from_websocket()` or `from_serial()`.
-            on_telemetry: Optional callback invoked whenever a MOTOR_TELEMETRY frame
-                arrives. Receives a list of dictionaries with per-motor states
-                (position_deg, speed_rpm, current gains, etc.). Runs on the
-                transport's background receiver thread; callers sharing state across
-                threads (e.g., in a GUI or game loop) should apply appropriate locking.
+            on_telemetry: Optional callback invoked with an ArmTelemetry snapshot
+                (every motor's state plus the forward-kinematics pose) each time an
+                ARM_TELEMETRY frame arrives (~5 times/sec).
+            on_message: Optional callback receiving human-readable text for
+                everything else the arm reports: ACKs, LOG messages, and (serial
+                only, when show_device_log is set) ESP32 debug text. Defaults to
+                print().
+
+            Both callbacks run on the transport's background receiver thread;
+            callers sharing state across threads (e.g. a GUI or game loop) need
+            their own locking.
         """
         self.transport = transport
         self.on_telemetry = on_telemetry
+        self.on_message: Callable[[str], None] = on_message or print
         self.telemetry: Dict[int, dict] = {}
+        self.pose_telemetry: Optional[dict] = None
+        self.telemetry_timestamp_ms: Optional[int] = None  # ESP32 millis() of the last snapshot
+        self.firmware_version: Optional[int] = None
         self._telemetry_lock = threading.Lock()
         self.started: bool = False
+        self._last_rx_time: Optional[float] = None  # time.monotonic() of the last valid frame
+        self._first_frame = threading.Event()
+        # Requests waiting for a reply (see _request()).
+        self._waiters: List["_Waiter"] = []
+        self._waiters_lock = threading.Lock()
 
         # Telemetry (~5/sec) and heartbeat (~1/3sec) are broadcast continuously by the
         # ESP32 and quickly bury any other output, so they're hidden by default.
         self.show_telemetry: bool = False
         self.show_heartbeat: bool = False
+        # Serial only: the ESP32's plain-text debug log shares the UART.
+        self.show_device_log: bool = False
     def __enter__(self):
         self.start();
         return self;
@@ -60,51 +95,43 @@ class Loon5Arm:
         self.close();
 
     @classmethod
-    def from_websocket(
-        self,
-        url: str,
-        on_telemetry: Optional[Callable[[List[dict]], None]] = None,
-    ) -> "Loon5Arm":
-        """Factory method to create and configure a Client using WebSocket transport.
+    def from_websocket(cls, url: str, **callbacks) -> "Loon5Arm":
+        """Create a client using the WebSocket (WiFi) transport.
 
         Args:
             url: WebSocket URL of the ESP32 (e.g., 'ws://192.168.4.1:80/ws').
-            on_telemetry: Optional callback invoked when telemetry frames arrive.
+            **callbacks: on_telemetry and/or on_message (see the constructor).
 
         Returns:
-            A configured Client instance ready to be started via `client.start()`.
+            A configured client ready to be started via `client.start()`.
         """
         instance = None
         transport = WebSocketTransport(
             url, on_frame_received=lambda frame: instance._handle_frame(frame)
         )
-        instance = self(transport, on_telemetry=on_telemetry)
+        instance = cls(transport, **callbacks)
         return instance
 
     @classmethod
-    def from_serial(
-        self,
-        port: str,
-        baudrate: int = 115200,
-        on_telemetry: Optional[Callable[[List[dict]], None]] = None,
-    ) -> "Loon5Arm":
-        """Factory method to create and configure a Client using Serial transport.
+    def from_serial(cls, port: str, baudrate: int = 115200, **callbacks) -> "Loon5Arm":
+        """Create a client using the Serial (USB) transport.
 
         Args:
             port: Serial device path or COM port (e.g., '/dev/ttyUSB0' or 'COM3').
             baudrate: Communication baud rate in bits/sec (default: 115200).
-            on_telemetry: Optional callback invoked when telemetry frames arrive.
+            **callbacks: on_telemetry and/or on_message (see the constructor).
 
         Returns:
-            A configured Client instance ready to be started via `client.start()`.
+            A configured client ready to be started via `client.start()`.
         """
         instance = None
         transport = SerialTransport(
             port=port,
             baudrate=baudrate,
             on_frame_received=lambda frame: instance._handle_frame(frame),
+            on_text_line=lambda line: instance._handle_device_log(line),
         )
-        instance = self(transport, on_telemetry=on_telemetry)
+        instance = cls(transport, **callbacks)
         return instance
 
     def start(self, timeout: float = 10.0) -> None:
@@ -119,11 +146,36 @@ class Loon5Arm:
         """
         if self.transport is None:
             raise RuntimeError("No transport configured for client.")
+        deadline = time.monotonic() + timeout
         self.transport.start(timeout=timeout)
         self.started = True
 
+        # Wait for the ESP32 to answer. Over serial the firmware doesn't
+        # broadcast telemetry until it has heard from the host, and the board
+        # may still be booting, so keep pinging until the first frame arrives.
+        while not self._first_frame.is_set():
+            if time.monotonic() >= deadline:
+                self.close()
+                raise RuntimeError("no response from the arm (is the firmware running?)")
+            self.ping()
+            self._first_frame.wait(timeout=0.5)
+
+    # The ESP32 broadcasts telemetry every ~200ms and a heartbeat every 3s.
+    CONNECTION_TIMEOUT_S = 5.0
+
     def is_connected(self) -> bool:
-        return self.started;
+        """True if a valid frame has arrived from the arm in the last few seconds."""
+        last = self._last_rx_time
+        return (
+            self.started
+            and last is not None
+            and time.monotonic() - last < self.CONNECTION_TIMEOUT_S
+        )
+
+    def _handle_device_log(self, line: str) -> None:
+        """Internal callback for ESP32 debug text received over serial."""
+        if self.show_device_log and line.strip():
+            self.on_message(f"[esp32] {line}")
 
     def _handle_frame(self, message: bytes) -> None:
         """Internal callback invoked when raw binary frames are received from transport.
@@ -137,25 +189,44 @@ class Loon5Arm:
         try:
             msg_type, payload = decode_frame(message)
         except ValueError as e:
-            print(f"[recv] malformed frame ({e}): {message.hex()}")
+            self.on_message(f"[recv] malformed frame ({e}): {message.hex()}")
             return
 
-        # Handle motor telemetry broadcasts (CAN status, angles, speeds, PID gains)
-        if msg_type == MsgType.MOTOR_TELEMETRY:
-            parsed = parse_motor_telemetry(payload)
+        self._last_rx_time = time.monotonic()
+        self._first_frame.set()
+
+        with self._waiters_lock:
+            waiters = list(self._waiters)
+        for waiter in waiters:
+            waiter.offer(msg_type, payload)
+
+        # Arm telemetry broadcasts: every motor (CAN status, angles, speeds,
+        # PID gains) plus the FK pose, in one snapshot.
+        if msg_type == MsgType.ARM_TELEMETRY:
+            try:
+                parsed = parse_arm_telemetry(payload)
+            except ValueError as e:
+                self.on_message(f"[recv] bad ARM_TELEMETRY ({e})")
+                return
             with self._telemetry_lock:
-                for m in parsed:
+                for m in parsed["motors"]:
                     self.telemetry[m["can_id"]] = m
+                self.pose_telemetry = parsed["pose"]
+                self.telemetry_timestamp_ms = parsed["timestamp_ms"]
+                self.firmware_version = parsed["firmware_version"]
             if self.on_telemetry is not None:
-                self.on_telemetry(parsed)
+                self.on_telemetry(self.get_telemetry())
             if not self.show_telemetry:
                 return
 
         # Suppress heartbeat pong prints unless explicitly enabled
         if msg_type == MsgType.PONG and not self.show_heartbeat:
             return
+        # Step test samples arrive in dozens of chunks; step_test() collects them.
+        if msg_type == MsgType.STEP_TEST_DATA and not self.show_telemetry:
+            return
 
-        print(f"[recv] {describe_payload(msg_type, payload)}")
+        self.on_message(f"[recv] {describe_payload(msg_type, payload)}")
 
     def send(self, msg_type: int, payload: bytes = b"") -> None:
         """Encode and transmit a binary command frame to the robot controller.
@@ -254,7 +325,7 @@ class Loon5Arm:
         Sends MsgType.MOTOR_POSITION (0x23).
 
         Args:
-            can_id: Target motor CAN bus identifier (1 to 6).
+            can_id: Target motor CAN bus identifier (1 to 5).
             degrees: Target position in degrees.
         """
         self.send(MsgType.MOTOR_POSITION, pack_motor_position(can_id, degrees))
@@ -268,7 +339,7 @@ class Loon5Arm:
         twist: float = 0.0,
         claw: float = 0.0,
     ) -> None:
-        """Directly command all 6 arm joints simultaneously, bypassing IK.
+        """Command all five motor joints and the claw at once, bypassing IK.
 
         Sends MsgType.JOINT_ANGLES_CMD (0x11).
 
@@ -278,7 +349,8 @@ class Loon5Arm:
             elbow: Elbow pitch joint angle in degrees (Joint 3).
             wrist: Wrist pitch joint angle in degrees (Joint 4).
             twist: Wrist roll/twist joint angle in degrees (Joint 5).
-            claw: End-effector claw opening in degrees (Joint 6).
+            claw: Claw opening. The claw is a servo, not a CAN motor: it is sent
+                in the same command but has no motor telemetry of its own.
         """
         self.send(
             MsgType.JOINT_ANGLES_CMD,
@@ -297,18 +369,35 @@ class Loon5Arm:
         """Convenience alias for `set_joint_angles()`."""
         self.set_joint_angles(base, shoulder, elbow, wrist, twist, claw)
 
-    def set_pid(self, can_id: int, kp: float, ki: float, kd: float) -> None:
-        """Configure PID controller gains for a specific motor on the fly.
+    def set_pid(
+        self, can_id: int, kp: float, ki: float, kd: float, kv: Optional[float] = None
+    ) -> None:
+        """Change a motor's gains on the fly, until it reboots. Use save_pid()
+        to keep them.
 
-        Sends MsgType.MOTOR_SET_PID (0x22).
+        Sends MsgType.MOTOR_SET_PID (0x22). Gains are integers 0-1024 in the
+        motor driver (MKS defaults: Kp 220, Ki 100, Kd 270, Kv 320).
 
         Args:
             can_id: CAN bus identifier of the motor.
-            kp: Proportional gain (determines stiffness and rise time).
-            ki: Integral gain (eliminates steady-state offset and gravity droop).
-            kd: Derivative gain (damps oscillations and prevents overshoot).
+            kp: Proportional gain (stiffness, rise time).
+            ki: Integral gain (removes steady-state error and gravity droop).
+            kd: Derivative gain (damps oscillation and overshoot).
+            kv: Velocity-loop gain; None keeps the motor's current Kv.
         """
-        self.send(MsgType.MOTOR_SET_PID, pack_motor_pid(can_id, kp, ki, kd))
+        self.send(MsgType.MOTOR_SET_PID, pack_motor_pid(can_id, kp, ki, kd, kv))
+
+    def set_working_current(self, can_id: int, milliamps: int) -> None:
+        """Set a motor's operating current limit.
+
+        Sends MsgType.MOTOR_SET_CURRENT (0x27). The motor stores it in its own
+        flash. 42D/28D/35D motors accept up to 3000 mA, 57D up to 5200 mA.
+
+        Args:
+            can_id: CAN bus identifier of the motor.
+            milliamps: Operating current limit in mA.
+        """
+        self.send(MsgType.MOTOR_SET_CURRENT, pack_motor_current(can_id, milliamps))
 
     def enable_motor(self, can_id: int, enabled: bool = True) -> None:
         """Enable or disable drive torque for a motor.
@@ -320,6 +409,26 @@ class Loon5Arm:
             enabled: True to engage active torque control, False to freewheel.
         """
         self.send(MsgType.MOTOR_ENABLE, pack_motor_enable(can_id, enabled))
+
+    def zero_motor(self, can_id: int) -> None:
+        """Set a motor's current position as its zero.
+
+        Sends MsgType.MOTOR_ZERO (0x21).
+
+        Args:
+            can_id: CAN bus identifier of the motor.
+        """
+        self.send(MsgType.MOTOR_ZERO, pack_motor_zero(can_id))
+
+    def send_log(self, text: str) -> None:
+        """Send a text message to the ESP32, which prints it on its serial console.
+
+        Sends MsgType.LOG (0x03).
+
+        Raises:
+            ValueError: The text is longer than 200 bytes (UTF-8).
+        """
+        self.send(MsgType.LOG, text.encode())
 
     def get_motor_telemetry(self, can_id: int) -> Optional[MotorTelemetry]:
         """Return the latest telemetry for a specific motor, or None if not yet received.
@@ -347,6 +456,211 @@ class Loon5Arm:
                 for can_id, data in self.telemetry.items()
             }
 
+    def request_telemetry(self) -> None:
+        """Ask the ESP32 for an immediate telemetry snapshot.
+
+        Sends MsgType.STATUS_REQUEST (0x04); the ESP32 replies with an
+        ARM_TELEMETRY (0x30) frame. Telemetry is also broadcast every ~200ms,
+        so this is only needed for an update sooner than that.
+        """
+        self.send(MsgType.STATUS_REQUEST)
+
+    def request_pose(self) -> None:
+        """Alias of `request_telemetry()`: the FK pose comes in ARM_TELEMETRY."""
+        self.request_telemetry()
+
+    def get_telemetry(self) -> Optional[ArmTelemetry]:
+        """Return the latest full snapshot (all motors + FK pose), or None if no
+        ARM_TELEMETRY frame has been received yet."""
+        with self._telemetry_lock:
+            if self.telemetry_timestamp_ms is None:
+                return None
+            return ArmTelemetry(
+                timestamp_ms=self.telemetry_timestamp_ms,
+                firmware_version=self.firmware_version,
+                motors={
+                    can_id: MotorTelemetry(**data)
+                    for can_id, data in self.telemetry.items()
+                },
+                pose=PoseTelemetry(**self.pose_telemetry)
+                if self.pose_telemetry is not None
+                else None,
+            )
+
+    def get_pose_telemetry(self) -> Optional[PoseTelemetry]:
+        """Return the latest FK pose telemetry, or None if not yet received.
+
+        Returns:
+            PoseTelemetry dataclass with (x, y, z, roll, pitch, yaw, grip),
+            or None if no ARM_TELEMETRY frame has been received yet.
+        """
+        with self._telemetry_lock:
+            return (
+                PoseTelemetry(**self.pose_telemetry)
+                if self.pose_telemetry is not None
+                else None
+            )
+
+
+    # ---- request/reply ----
+
+    def _request(self, msg_type: int, payload: bytes, handler, timeout: float):
+        """Send a command and block until `handler` finishes with a reply.
+
+        handler(msg_type, payload) is called with every frame that arrives
+        until it returns something other than None (the result) or raises (the
+        error). It runs on the receiver thread.
+        """
+        waiter = _Waiter(handler)
+        with self._waiters_lock:
+            self._waiters.append(waiter)
+        try:
+            self.send(msg_type, payload)
+            if not waiter.done.wait(timeout):
+                raise TimeoutError(f"no reply to {MsgType(msg_type).name} within {timeout:.1f}s")
+            if waiter.error is not None:
+                raise waiter.error
+            return waiter.result
+        finally:
+            with self._waiters_lock:
+                self._waiters.remove(waiter)
+
+    @staticmethod
+    def _failed_ack(msg_type: int, payload: bytes, request: MsgType) -> Optional[str]:
+        """The firmware's failure message if this frame is a failed ACK of `request`."""
+        if msg_type != MsgType.ACK:
+            return None
+        acked, ok, text = parse_ack(payload)
+        if acked == request and not ok:
+            return text or "failed"
+        return None
+
+    # ---- PID tuning ----
+
+    def read_pid(self, can_id: int, timeout: float = 2.0) -> PidGains:
+        """Read the gains the motor driver is actually using.
+
+        Sends MsgType.MOTOR_GET_PID (0x28) and waits for PID_REPORT (0x32).
+
+        Raises:
+            RuntimeError: The motor did not respond.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            error = self._failed_ack(msg_type, payload, MsgType.MOTOR_GET_PID)
+            if error:
+                raise RuntimeError(f"read PID of motor {can_id}: {error}")
+            if msg_type == MsgType.PID_REPORT:
+                g = parse_pid_gains(payload)
+                if g["can_id"] == can_id:
+                    return PidGains(g["kp"], g["ki"], g["kd"], g["kv"])
+            return None
+
+        return self._request(MsgType.MOTOR_GET_PID, bytes([can_id]), handle, timeout)
+
+    def save_pid(self, can_id: int, gains: PidGains, timeout: float = 3.0) -> None:
+        """Apply gains and save them in the ESP32's loon_config.json, so they
+        are applied again at every boot.
+
+        Sends MsgType.MOTOR_SAVE_PID (0x29) and waits for its ACK.
+
+        Raises:
+            ValueError: A gain is outside 0-1024.
+            RuntimeError: The motor or the config save failed.
+            TimeoutError: The arm did not reply.
+        """
+        _check_gains(gains)
+
+        def handle(msg_type, payload):
+            if msg_type != MsgType.ACK:
+                return None
+            acked, ok, text = parse_ack(payload)
+            if acked != MsgType.MOTOR_SAVE_PID:
+                return None
+            if not ok:
+                raise RuntimeError(f"save PID of motor {can_id}: {text}")
+            return True
+
+        self._request(
+            MsgType.MOTOR_SAVE_PID,
+            pack_pid_gains(can_id, gains.kp, gains.ki, gains.kd, gains.kv),
+            handle,
+            timeout,
+        )
+
+    def step_test(
+        self,
+        can_id: int,
+        step_deg: float,
+        duration_ms: int = 1000,
+        velocity_rpm: int = 0,
+        accel: int = 0,
+        return_to_start: bool = True,
+        timeout: Optional[float] = None,
+    ) -> StepResponse:
+        """Move one motor by step_deg and record its position as fast as the
+        CAN bus allows (every few ms, up to 600 samples), for PID tuning.
+
+        The motor moves! The ESP32 holds the CAN bus for the whole capture, so
+        the other motors' telemetry pauses. Disabling a motor (E-stop) aborts it.
+
+        Sends MsgType.STEP_TEST (0x2A); the ESP32 ACKs, runs the test, then
+        sends the samples in several STEP_TEST_DATA (0x33) frames.
+
+        Args:
+            can_id: Motor to test (1-5).
+            step_deg: Move size in joint degrees, relative to where the motor
+                is now; 0 < |step_deg| <= 90.
+            duration_ms: Capture window, 1-5000 ms.
+            velocity_rpm: Move speed; 0 uses the motor's configured speed and
+                acceleration. To see the position loop rather than the speed
+                ramp, use a high speed.
+            accel: Move acceleration (0-255), used only when velocity_rpm is set.
+            return_to_start: Move back to the start position afterwards.
+            timeout: Seconds to wait for the result; default duration + 5 s.
+
+        Returns:
+            The StepResponse. Its status is OK, ABORTED or MOTOR_ERROR; with
+            MOTOR_ERROR or ABORTED it holds the samples taken until then.
+
+        Raises:
+            RuntimeError: The ESP32 refused the test (another one running,
+                bad parameters).
+            TimeoutError: The result did not arrive in time.
+        """
+        if timeout is None:
+            timeout = duration_ms / 1000.0 + 5.0
+        chunks: Dict[int, list] = {}
+
+        def handle(msg_type, payload):
+            error = self._failed_ack(msg_type, payload, MsgType.STEP_TEST)
+            if error:
+                raise RuntimeError(f"step test of motor {can_id}: {error}")
+            if msg_type != MsgType.STEP_TEST_DATA:
+                return None
+            chunk = parse_step_chunk(payload)
+            if chunk["can_id"] != can_id:
+                return None
+            chunks[chunk["first"]] = chunk["samples"]
+            if sum(len(c) for c in chunks.values()) < chunk["total"]:
+                return None
+            samples = [s for first in sorted(chunks) for s in chunks[first]]
+            return StepResponse(
+                can_id=can_id,
+                status=StepTestStatus(chunk["status"]),
+                start_deg=chunk["start_deg"],
+                target_deg=chunk["target_deg"],
+                times_ms=[t_us / 1000.0 for t_us, _ in samples],
+                positions_deg=[p for _, p in samples],
+            )
+
+        return self._request(
+            MsgType.STEP_TEST,
+            pack_step_test(can_id, step_deg, duration_ms, velocity_rpm, accel, return_to_start),
+            handle,
+            timeout,
+        )
 
     def ping(self) -> None:
         """Send a PING heartbeat request (MsgType.PING / 0x00) to verify link connectivity.
@@ -360,3 +674,33 @@ class Loon5Arm:
         if self.transport is not None:
             self.transport.close()
             self.started = False
+
+
+def _check_gains(gains: PidGains) -> None:
+    for name in ("kp", "ki", "kd", "kv"):
+        value = getattr(gains, name)
+        if not 0 <= value <= PID_GAIN_MAX:
+            raise ValueError(f"{name}={value} is outside 0-{PID_GAIN_MAX}")
+
+
+class _Waiter:
+    """One pending request: see Loon5Arm._request()."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.done = threading.Event()
+        self.result = None
+        self.error: Optional[BaseException] = None
+
+    def offer(self, msg_type: int, payload: bytes) -> None:
+        if self.done.is_set():
+            return
+        try:
+            result = self.handler(msg_type, payload)
+        except Exception as e:  # finishes the request with this error
+            self.error = e
+            self.done.set()
+            return
+        if result is not None:
+            self.result = result
+            self.done.set()

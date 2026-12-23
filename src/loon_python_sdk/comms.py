@@ -1,4 +1,5 @@
 import struct
+from typing import Callable
 
 from loon_python_sdk.enums import MsgType
 
@@ -33,10 +34,89 @@ def decode_frame(data: bytes):
     return msg_type, payload
 
 
+class StreamFrameDecoder:
+    """Extracts frames from a raw byte stream (serial). The ESP32's plain-text
+    debug log shares the UART with the binary frames, so anything that isn't a
+    valid frame is passed to on_text_line one line at a time.
+
+    Mirrors the firmware's FrameParser: scan for START_BYTE, validate SIZE and
+    checksum, and on failure treat one byte as text and rescan. A stray START_BYTE
+    ('~') in log text can hold back decoding until enough bytes arrive to reject
+    it -- at most ~200 bytes, i.e. less than one telemetry period on a live link."""
+
+    def __init__(
+        self,
+        on_frame: Callable[[bytes], None],
+        on_text_line: Callable[[str], None] = lambda _line: None,
+    ):
+        self._buf = bytearray()
+        self._text = bytearray()
+        self._on_frame = on_frame
+        self._on_text_line = on_text_line
+
+    def _emit_text(self, data) -> None:
+        for b in data:
+            if b == 0x0A:  # newline
+                self._on_text_line(self._text.decode(errors="replace").rstrip("\r"))
+                self._text.clear()
+            else:
+                self._text.append(b)
+
+    def feed(self, data: bytes) -> None:
+        """Feed newly received bytes; calls on_frame with each complete raw frame."""
+        self._buf += data
+        while True:
+            start = self._buf.find(START_BYTE)
+            if start < 0:
+                self._emit_text(self._buf)
+                self._buf.clear()
+                return
+            if start > 0:
+                self._emit_text(self._buf[:start])
+                del self._buf[:start]
+            if len(self._buf) < 3:
+                return  # need START+TYPE+SIZE
+            size = self._buf[2]
+            if size > MAX_PAYLOAD:
+                self._emit_text(self._buf[:1])
+                del self._buf[:1]
+                continue
+            frame_len = 3 + size + 1
+            if len(self._buf) < frame_len:
+                return  # wait for the rest of the frame
+            if checksum(self._buf[1:3 + size]) != self._buf[3 + size]:
+                self._emit_text(self._buf[:1])
+                del self._buf[:1]
+                continue
+            frame = bytes(self._buf[:frame_len])
+            del self._buf[:frame_len]
+            self._on_frame(frame)
+
+
 # ---- payload helpers (match include/comm.h struct layouts, little-endian) ----
 
+POSE_WIRE_FMT = "<7f"
+POSE_WIRE_SIZE = struct.calcsize(POSE_WIRE_FMT)  # 28 bytes (PoseCommand_t)
+
+
 def pack_pose(x, y, z, roll, pitch, yaw, grip):
-    return struct.pack("<7f", x, y, z, roll, pitch, yaw, grip)
+    return struct.pack(POSE_WIRE_FMT, x, y, z, roll, pitch, yaw, grip)
+
+
+def parse_pose(payload: bytes) -> dict:
+    """Decode a PoseWire (include/comm.h: 7 little-endian floats)."""
+    if len(payload) != POSE_WIRE_SIZE:
+        raise ValueError(f"expected {POSE_WIRE_SIZE} bytes for a pose, got {len(payload)}")
+    x, y, z, roll, pitch, yaw, grip = struct.unpack(POSE_WIRE_FMT, payload)
+    return {
+        "x": x,
+        "y": y,
+        "z": z,
+        "roll": roll,
+        "pitch": pitch,
+        "yaw": yaw,
+        "grip": grip,
+    }
 
 
 def pack_joint_angles(base, shoulder, elbow, wrist, twist, claw):
@@ -51,12 +131,69 @@ def pack_motor_zero(can_id):
     return struct.pack("<B", can_id)
 
 
-def pack_motor_pid(can_id, kp, ki, kd):
-    return struct.pack("<Bfff", can_id, kp, ki, kd)
+def pack_motor_pid(can_id, kp, ki, kd, kv=None):
+    """Without kv this is the 13-byte form, which keeps the motor's current Kv."""
+    if kv is None:
+        return struct.pack("<Bfff", can_id, kp, ki, kd)
+    return struct.pack("<Bffff", can_id, kp, ki, kd, kv)
+
+
+# Mirrors PidGainsWire in include/comm.h (MOTOR_SAVE_PID and PID_REPORT).
+PID_GAINS_FMT = "<BHHHH"
+
+
+def pack_pid_gains(can_id, kp, ki, kd, kv):
+    return struct.pack(PID_GAINS_FMT, can_id, int(kp), int(ki), int(kd), int(kv))
+
+
+def parse_pid_gains(payload: bytes) -> dict:
+    can_id, kp, ki, kd, kv = struct.unpack(PID_GAINS_FMT, payload)
+    return {"can_id": can_id, "kp": kp, "ki": ki, "kd": kd, "kv": kv}
+
+
+# Mirrors StepTestCmd in include/comm.h.
+def pack_step_test(can_id, step_deg, duration_ms, velocity_rpm, accel, return_to_start):
+    return struct.pack(
+        "<BfHHBB", can_id, step_deg, duration_ms, velocity_rpm, accel, 1 if return_to_start else 0
+    )
+
+
+# Mirrors StepTestDataWire in include/comm.h: a header, then `count` samples
+# of (uint32 tUs, float positionDeg).
+STEP_DATA_HEADER_FMT = "<BBHHBff"
+STEP_DATA_HEADER_SIZE = struct.calcsize(STEP_DATA_HEADER_FMT)  # 16 bytes
+STEP_SAMPLE_FMT = "<If"
+STEP_SAMPLE_SIZE = struct.calcsize(STEP_SAMPLE_FMT)  # 8 bytes
+
+
+def parse_step_chunk(payload: bytes) -> dict:
+    """Decode one STEP_TEST_DATA frame."""
+    if len(payload) < STEP_DATA_HEADER_SIZE:
+        raise ValueError(f"step data too short ({len(payload)} bytes)")
+    can_id, status, total, first, count, start, target = struct.unpack_from(STEP_DATA_HEADER_FMT, payload)
+    if len(payload) != STEP_DATA_HEADER_SIZE + count * STEP_SAMPLE_SIZE:
+        raise ValueError(f"step data with {count} samples has {len(payload)} bytes")
+    samples = [
+        struct.unpack_from(STEP_SAMPLE_FMT, payload, STEP_DATA_HEADER_SIZE + i * STEP_SAMPLE_SIZE)
+        for i in range(count)
+    ]
+    return {
+        "can_id": can_id,
+        "status": status,
+        "total": total,
+        "first": first,
+        "start_deg": start,
+        "target_deg": target,
+        "samples": samples,  # [(t_us, position_deg), ...]
+    }
 
 
 def pack_motor_position(can_id, degrees):
     return struct.pack("<Bf", can_id, degrees)
+
+
+def pack_motor_current(can_id, milliamps):
+    return struct.pack("<BH", can_id, milliamps)
 
 
 # Mirrors HomingConfig in include/comm.h: canId, direction, speed, mode, offset, current
@@ -76,9 +213,9 @@ ACK_FMT = "<BB32s"
 MOTOR_STATUS_NAMES = {0: "offline", 1: "online", 2: "error"}
 
 
-def parse_motor_telemetry(payload: bytes) -> list:
-    """Decode a MOTOR_TELEMETRY payload into a list of dicts, one per motor.
-    Mirrors MotorStateWire in include/comm.h / parseMotorTelemetry in data/app.js."""
+def parse_motor_states(payload: bytes) -> list:
+    """Decode a packed array of MotorStateWire (include/comm.h) into a list of
+    dicts, one per motor."""
     count = len(payload) // MOTOR_STATE_WIRE_SIZE
     motors = []
     for i in range(count):
@@ -100,6 +237,39 @@ def parse_motor_telemetry(payload: bytes) -> list:
     return motors
 
 
+# Mirrors ArmTelemetryWire in include/comm.h:
+#   uint32 timestampMs, uint8 motorCount, uint8 firmwareVersion,
+#   MotorStateWire motors[motorCount], PoseWire pose
+ARM_TELEMETRY_HEADER_FMT = "<IBB"
+ARM_TELEMETRY_HEADER_SIZE = struct.calcsize(ARM_TELEMETRY_HEADER_FMT)  # 6 bytes
+
+
+def parse_arm_telemetry(payload: bytes) -> dict:
+    """Decode an ARM_TELEMETRY payload into
+    {"timestamp_ms", "firmware_version", "motors": [motor dicts], "pose": pose dict}."""
+    if len(payload) < ARM_TELEMETRY_HEADER_SIZE:
+        raise ValueError(f"arm telemetry too short ({len(payload)} bytes)")
+    timestamp_ms, motor_count, firmware_version = struct.unpack_from(ARM_TELEMETRY_HEADER_FMT, payload)
+    motors_end = ARM_TELEMETRY_HEADER_SIZE + motor_count * MOTOR_STATE_WIRE_SIZE
+    expected = motors_end + POSE_WIRE_SIZE
+    if len(payload) != expected:
+        raise ValueError(
+            f"arm telemetry with {motor_count} motors should be {expected} bytes, got {len(payload)}"
+        )
+    return {
+        "timestamp_ms": timestamp_ms,
+        "firmware_version": firmware_version,
+        "motors": parse_motor_states(payload[ARM_TELEMETRY_HEADER_SIZE:motors_end]),
+        "pose": parse_pose(payload[motors_end:]),
+    }
+
+
+def parse_ack(payload: bytes) -> tuple:
+    """Decode an ACK into (acked_type, success, message)."""
+    acked_type, success, message = struct.unpack(ACK_FMT, payload)
+    return acked_type, bool(success), message.split(b"\x00", 1)[0].decode(errors="replace")
+
+
 def describe_payload(msg_type: int, payload: bytes) -> str:
     try:
         t = MsgType(msg_type)
@@ -109,8 +279,7 @@ def describe_payload(msg_type: int, payload: bytes) -> str:
     if t == MsgType.PONG:
         return "PONG (heartbeat)"
     if t == MsgType.ACK:
-        acked_type, success, message = struct.unpack(ACK_FMT, payload)
-        text = message.split(b"\x00", 1)[0].decode(errors="replace")
+        acked_type, success, text = parse_ack(payload)
         try:
             acked_name = MsgType(acked_type).name
         except ValueError:
@@ -119,18 +288,33 @@ def describe_payload(msg_type: int, payload: bytes) -> str:
         return f"ACK[{acked_name}] {status}" + (f" ({text})" if text else "")
     if t == MsgType.LOG:
         return f"LOG: {payload.decode(errors='replace')}"
-    if t == MsgType.MOTOR_TELEMETRY:
-        lines = []
-        for m in parse_motor_telemetry(payload):
+    if t == MsgType.ARM_TELEMETRY:
+        telemetry = parse_arm_telemetry(payload)
+        p = telemetry["pose"]
+        lines = [
+            f"  t={telemetry['timestamp_ms']}ms fw=v{telemetry['firmware_version']} "
+            f"pose: pos=({p['x']:.2f}, {p['y']:.2f}, {p['z']:.2f}) "
+            f"rot=({p['roll']:.2f}, {p['pitch']:.2f}, {p['yaw']:.2f}) grip={p['grip']:.2f}"
+        ]
+        for m in telemetry["motors"]:
             lines.append(
                 f"  motor {m['can_id']}: {'enabled' if m['enabled'] else 'disabled'}, "
                 f"{MOTOR_STATUS_NAMES.get(m['status'], m['status'])}, "
                 f"pos={m['position_deg']:.2f} target={m['target_position_deg']:.2f} speed={m['speed_rpm']:.2f} "
                 f"pid=({m['kp']:.3f},{m['ki']:.3f},{m['kd']:.3f})"
+                f" current={m['working_current_ma']}mA"
                 f"{' REVERSED' if m['reversed'] else ''}"
-                f"current={m['working_current_ma']}mA "
             )
-        return "MOTOR_TELEMETRY:\n" + "\n".join(lines)
+        return "ARM_TELEMETRY:\n" + "\n".join(lines)
+    if t == MsgType.PID_REPORT:
+        g = parse_pid_gains(payload)
+        return f"PID_REPORT motor {g['can_id']}: kp={g['kp']} ki={g['ki']} kd={g['kd']} kv={g['kv']}"
+    if t == MsgType.STEP_TEST_DATA:
+        c = parse_step_chunk(payload)
+        return (
+            f"STEP_TEST_DATA motor {c['can_id']} status={c['status']} "
+            f"samples {c['first']}-{c['first'] + len(c['samples'])} of {c['total']}"
+        )
     return f"{t.name}, {len(payload)} bytes: {payload.hex()}"
 
 
