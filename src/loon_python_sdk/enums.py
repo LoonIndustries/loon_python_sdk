@@ -18,6 +18,7 @@ class MsgType(IntEnum):
     CONFIG_HOMING = 0x24
     EXECUTE_HOMING = 0x25
     HOME_ARM = 0x26
+    MOTOR_JOG = 0x2D  # run toward a target at a speed; ACK only on failure
     MOTOR_SET_CURRENT = 0x27
     MOTOR_GET_PID = 0x28  # ESP32 reads the motor driver's gains and replies with PID_REPORT
     MOTOR_SAVE_PID = 0x29  # apply gains and save them to the ESP32's loon_config.json

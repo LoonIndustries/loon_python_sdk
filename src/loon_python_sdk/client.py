@@ -12,6 +12,7 @@ from loon_python_sdk.comms import (
     pack_motor_current,
     pack_motor_enable,
     pack_motor_pid,
+    pack_motor_jog,
     pack_motor_position,
     pack_motor_zero,
     pack_pid_gains,
@@ -329,6 +330,32 @@ class Loon5Arm:
             degrees: Target position in degrees.
         """
         self.send(MsgType.MOTOR_POSITION, pack_motor_position(can_id, degrees))
+
+    # The ESP32 stops a jog that is not repeated within this long (kJogTimeoutMs).
+    JOG_TIMEOUT_S = 0.5
+
+    def jog(self, can_id: int, target_deg: float, speed_deg_s: float) -> None:
+        """Run one motor toward target_deg at speed_deg_s, for gamepad-style
+        control. One command per change instead of a stream of positions, so
+        the motor keeps a smooth speed.
+
+        Sends MsgType.MOTOR_JOG (0x2D). The speed is capped at the motor's
+        configured velocity. Call it again at least every JOG_TIMEOUT_S while
+        the motor should keep going (repeats cost no CAN traffic); otherwise
+        the ESP32 stops it. Use stop_jog() to stop. set_angle(),
+        set_joint_angles() and disabling the motor also end a jog.
+
+        Args:
+            can_id: Motor CAN id (1-5).
+            target_deg: Where to stop at the latest, usually the joint limit in
+                the direction of travel (joint degrees).
+            speed_deg_s: Joint speed in degrees per second, > 0.
+        """
+        self.send(MsgType.MOTOR_JOG, pack_motor_jog(can_id, target_deg, max(0.0, speed_deg_s)))
+
+    def stop_jog(self, can_id: int) -> None:
+        """Decelerate a jogging motor to a stop where it is."""
+        self.send(MsgType.MOTOR_JOG, pack_motor_jog(can_id, 0.0, 0.0))
 
     def set_joint_angles(
         self,

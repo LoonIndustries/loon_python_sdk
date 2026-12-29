@@ -76,6 +76,23 @@ arm.close()
 arm.set_pose(x=200.0, y=0.0, z=150.0, roll=0.0, pitch=15.0, yaw=0.0, grip=30.0)
 ```
 
+#### Jogging (gamepads, keyboards)
+
+Streaming many small position steps makes the motors re-plan constantly and
+crawl. For a held stick, jog instead: one command per speed change, and the
+motor runs smoothly toward the target until you stop it.
+
+```python
+# Run the base toward +180 deg at 45 deg/s. Repeat at least every
+# arm.JOG_TIMEOUT_S (0.5 s) while it should keep going: repeats cost no CAN
+# traffic, and the ESP32 stops a jog that isn't refreshed.
+arm.jog(can_id=1, target_deg=180.0, speed_deg_s=45.0)
+arm.stop_jog(1)  # decelerate to a stop where it is
+
+# NaN in set_joint_angles leaves that motor alone, e.g. to move only the claw:
+arm.set_joint_angles(*[float("nan")] * 5, claw=80.0)
+```
+
 ### 4. Listening to Real-Time Telemetry
 
 The arm broadcasts a telemetry snapshot about 5 times a second: every motor plus

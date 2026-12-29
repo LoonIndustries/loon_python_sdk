@@ -203,6 +203,11 @@ def pack_homing_config(can_id, direction, speed, mode, offset, current):
     return struct.pack("<BBHBIH", can_id, direction, speed, mode, offset, current)
 
 
+def pack_motor_jog(can_id, target_deg, speed_deg_s):
+    """Mirrors MotorJogCmd in include/comm.h."""
+    return struct.pack("<Bff", can_id, target_deg, speed_deg_s)
+
+
 def pack_homing_cmd(can_id):
     return struct.pack("<B", can_id)
 
