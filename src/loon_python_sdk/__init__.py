@@ -7,6 +7,7 @@ from .client import Loon5Arm
 from .enums import (
     ArmTelemetry,
     MotorConnectionStatus,
+    MotorConfig,
     MotorIds,
     MotorTelemetry,
     MsgType,
@@ -25,6 +26,7 @@ __all__ = [
     "TransportType",
     "MsgType",
     "MotorIds",
+    "MotorConfig",
     "MotorConnectionStatus",
     "ArmTelemetry",
     "MotorTelemetry",

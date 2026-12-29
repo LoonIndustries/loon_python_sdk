@@ -1,11 +1,14 @@
+import struct
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from dataclasses import replace
+from typing import Callable, Dict, List, Optional, Tuple
 
 from loon_python_sdk.comms import (
     decode_frame,
     describe_payload,
     encode_frame,
+    pack_config_set,
     pack_homing_cmd,
     pack_homing_config,
     pack_joint_angles,
@@ -14,18 +17,23 @@ from loon_python_sdk.comms import (
     pack_motor_pid,
     pack_motor_jog,
     pack_motor_position,
+    pack_motor_read,
     pack_motor_zero,
     pack_pid_gains,
     pack_pose,
     pack_step_test,
     parse_ack,
     parse_arm_telemetry,
+    parse_config_data,
+    parse_motor_reading,
     parse_pid_gains,
     parse_step_chunk,
 )
 from loon_python_sdk.enums import (
     PID_GAIN_MAX,
     ArmTelemetry,
+    MotorConfig,
+    MotorIds,
     MotorTelemetry,
     MsgType,
     PidGains,
@@ -82,6 +90,8 @@ class Loon5Arm:
         # Requests waiting for a reply (see _request()).
         self._waiters: List["_Waiter"] = []
         self._waiters_lock = threading.Lock()
+        # One config change at a time: each is a read, an edit and a write.
+        self._config_lock = threading.RLock()
 
         # Telemetry (~5/sec) and heartbeat (~1/3sec) are broadcast continuously by the
         # ESP32 and quickly bury any other output, so they're hidden by default.
@@ -223,6 +233,9 @@ class Loon5Arm:
         # Suppress heartbeat pong prints unless explicitly enabled
         if msg_type == MsgType.PONG and not self.show_heartbeat:
             return
+        # Polling read_position() makes hundreds of these.
+        if msg_type == MsgType.MOTOR_READING and not self.show_telemetry:
+            return
         # Step test samples arrive in dozens of chunks; step_test() collects them.
         if msg_type == MsgType.STEP_TEST_DATA and not self.show_telemetry:
             return
@@ -320,7 +333,7 @@ class Loon5Arm:
         """
         self.send(MsgType.POSE_CMD, pack_pose(x, y, z, roll, pitch, yaw, grip))
 
-    def set_angle(self, can_id: int, degrees: float) -> None:
+    def set_angle(self, can_id: int, degrees: float, velocity_rpm: int = 0, accel: int = 0) -> None:
         """Command an individual motor directly to an absolute target angle.
 
         Sends MsgType.MOTOR_POSITION (0x23).
@@ -328,8 +341,35 @@ class Loon5Arm:
         Args:
             can_id: Target motor CAN bus identifier (1 to 5).
             degrees: Target position in degrees.
+            velocity_rpm: Move speed; 0 uses the motor's configured one.
+            accel: Move acceleration (1-255); 0 uses the configured one.
         """
-        self.send(MsgType.MOTOR_POSITION, pack_motor_position(can_id, degrees))
+        self.send(MsgType.MOTOR_POSITION, pack_motor_position(can_id, degrees, velocity_rpm, accel))
+
+    def read_position(self, can_id: int, timeout: float = 0.5) -> Tuple[float, int]:
+        """Read a motor's position right now, instead of waiting for telemetry.
+
+        Sends MsgType.MOTOR_READ (0x2E) and waits for MOTOR_READING (0x35).
+
+        Returns:
+            (position in joint degrees, ESP32 time of the reading in
+            microseconds, which wraps at 2**32).
+
+        Raises:
+            RuntimeError: The motor did not reply.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            error = self._failed_ack(msg_type, payload, MsgType.MOTOR_READ)
+            if error:
+                raise RuntimeError(f"read position of motor {int(can_id)}: {error}")
+            if msg_type != MsgType.MOTOR_READING:
+                return None
+            got_id, t_us, position = parse_motor_reading(payload)
+            return (position, t_us) if got_id == can_id else None
+
+        return self._request(MsgType.MOTOR_READ, pack_motor_read(can_id), handle, timeout)
 
     # The ESP32 stops a jog that is not repeated within this long (kJogTimeoutMs).
     JOG_TIMEOUT_S = 0.5
@@ -561,6 +601,82 @@ class Loon5Arm:
         if acked == request and not ok:
             return text or "failed"
         return None
+
+    # ---- config ----
+
+    def get_motor_config(self, can_id: int, timeout: float = 2.0) -> MotorConfig:
+        """One motor's settings, as the arm is using them.
+
+        Sends MsgType.CONFIG_GET (0x40) and waits for CONFIG_DATA (0x42).
+
+        Raises:
+            RuntimeError: The motor id is invalid.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            error = self._failed_ack(msg_type, payload, MsgType.CONFIG_GET)
+            if error:
+                raise RuntimeError(f"get config of motor {int(can_id)}: {error}")
+            if msg_type != MsgType.CONFIG_DATA:
+                return None
+            got_id, config = parse_config_data(payload)
+            return config if got_id == can_id else None
+
+        return self._request(MsgType.CONFIG_GET, bytes([can_id]), handle, timeout)
+
+    def set_motor_config(
+        self, can_id: int, config: MotorConfig, save: bool = True, timeout: float = 3.0
+    ) -> None:
+        """Replace all of one motor's settings and send them to the motor. Get
+        them with get_motor_config() first and edit what you want to change, or
+        use update_motor_config().
+
+        Args:
+            can_id: CAN bus identifier of the motor.
+            config: The new settings.
+            save: Also store them in the ESP32's loon_config.json. If False,
+                they last until the ESP32 reboots.
+            timeout: Seconds to wait for the arm.
+
+        Don't call this from an on_telemetry/on_message callback: it waits for
+        a reply that arrives on the same thread.
+
+        Sends MsgType.CONFIG_SET (0x41) and waits for its ACK.
+
+        Raises:
+            ValueError: A value has the wrong type or doesn't fit its field.
+            RuntimeError: The arm refused a value (then nothing changed), the motor
+                didn't reply, or saving failed.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            if msg_type != MsgType.ACK:
+                return None
+            acked, ok, text = parse_ack(payload)
+            if acked != MsgType.CONFIG_SET:
+                return None
+            if not ok:
+                raise RuntimeError(f"set config of motor {int(can_id)}: {text}")
+            return True
+
+        try:
+            payload = pack_config_set(can_id, config, save)
+        except struct.error as e:
+            raise ValueError(f"invalid config for motor {int(can_id)}: {e}") from None
+        with self._config_lock:
+            self._request(MsgType.CONFIG_SET, payload, handle, timeout)
+
+    def update_motor_config(self, can_id: int, save: bool = True, **changes) -> None:
+        """Change some of one motor's settings (MotorConfig field names) and
+        keep the rest, e.g. update_motor_config(2, velocity=300)."""
+        with self._config_lock:
+            self.set_motor_config(can_id, replace(self.get_motor_config(can_id), **changes), save)
+
+    def get_config(self) -> Dict[int, MotorConfig]:
+        """Every motor's settings, keyed by CAN id."""
+        return {int(m): self.get_motor_config(m) for m in MotorIds}
 
     # ---- PID tuning ----
 

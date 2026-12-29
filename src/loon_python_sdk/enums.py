@@ -19,6 +19,7 @@ class MsgType(IntEnum):
     EXECUTE_HOMING = 0x25
     HOME_ARM = 0x26
     MOTOR_JOG = 0x2D  # run toward a target at a speed; ACK only on failure
+    MOTOR_READ = 0x2E  # read a position right now; ESP32 replies with MOTOR_READING
     MOTOR_SET_CURRENT = 0x27
     MOTOR_GET_PID = 0x28  # ESP32 reads the motor driver's gains and replies with PID_REPORT
     MOTOR_SAVE_PID = 0x29  # apply gains and save them to the ESP32's loon_config.json
@@ -27,6 +28,10 @@ class MsgType(IntEnum):
     ARM_TELEMETRY = 0x30
     PID_REPORT = 0x32
     STEP_TEST_DATA = 0x33
+    MOTOR_READING = 0x35
+    CONFIG_GET = 0x40  # one motor's config; ESP32 replies with CONFIG_DATA
+    CONFIG_SET = 0x41  # replace one motor's config; ACK
+    CONFIG_DATA = 0x42
 
 
 class StepTestStatus(IntEnum):
@@ -117,3 +122,32 @@ class StepResponse:
     target_deg: float
     times_ms: List[float] = field(default_factory=list)  # since the move command
     positions_deg: List[float] = field(default_factory=list)
+
+
+@dataclass
+class MotorConfig:
+    """One motor's settings on the ESP32. Mirrors MotorConfig in the
+    firmware's include/config.h, in the same order."""
+
+    home_offset: int  # encoder counts (0x4000 = 360 deg); mechanical-limit homing only
+    # How far gravity makes the joint sag, in degrees:
+    #   gravity[0]*cos(upper arm) + gravity[1]*cos(forearm) + gravity[2]*cos(hand)
+    # with link angles from horizontal. Moves aim past the target by that much.
+    # All zeros = no correction. Only motors 2-4 use it, and they need ki = 0.
+    gravity: List[float]
+    kp: int  # position-loop gains, 0-1024
+    ki: int
+    kd: int
+    kv: int
+    velocity: int  # normal movement speed, RPM
+    working_current_ma: int  # maximum operating current
+    home_speed: int  # RPM
+    home_current: int  # mA; mechanical-limit homing only
+    accel: int  # 0-255, 0 = no ramp
+    work_mode: int  # 5 = bus FOC; only takes effect at boot
+    home_trig: int
+    home_dir: int  # 0 = CW, 1 = CCW
+    home_limit_enable: int
+    home_mode: int  # 0 = origin switch, 1 = mechanical limit, 2 = single lap
+    reversed: bool
+    over_current_protect: bool

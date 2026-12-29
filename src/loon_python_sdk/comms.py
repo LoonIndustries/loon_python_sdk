@@ -1,7 +1,7 @@
 import struct
 from typing import Callable
 
-from loon_python_sdk.enums import MsgType
+from loon_python_sdk.enums import MotorConfig, MsgType
 
 START_BYTE = 0x7E
 MAX_PAYLOAD = 200
@@ -188,8 +188,18 @@ def parse_step_chunk(payload: bytes) -> dict:
     }
 
 
-def pack_motor_position(can_id, degrees):
-    return struct.pack("<Bf", can_id, degrees)
+def pack_motor_read(can_id):
+    return struct.pack("<B", can_id)
+
+
+def parse_motor_reading(payload: bytes) -> tuple:
+    """Decode MotorReadingWire (include/comm.h) into (can_id, ESP32 time in us, position_deg)."""
+    return struct.unpack("<BIf", payload)
+
+
+def pack_motor_position(can_id, degrees, velocity_rpm=0, accel=0):
+    """Mirrors MotorPositionCmd in include/comm.h."""
+    return struct.pack("<BfHB", can_id, degrees, velocity_rpm, accel)
 
 
 def pack_motor_current(can_id, milliamps):
@@ -269,6 +279,28 @@ def parse_arm_telemetry(payload: bytes) -> dict:
     }
 
 
+# Mirrors MotorConfig in include/config.h.
+MOTOR_CONFIG_FMT = "I3f8H6B2?"
+
+
+def pack_config_set(can_id: int, config: MotorConfig, save: bool) -> bytes:
+    """Mirrors ConfigSetCmd in include/comm.h."""
+    c = config
+    return struct.pack(
+        "<BB" + MOTOR_CONFIG_FMT, can_id, 1 if save else 0,
+        c.home_offset, *c.gravity,
+        c.kp, c.ki, c.kd, c.kv, c.velocity, c.working_current_ma, c.home_speed, c.home_current,
+        c.accel, c.work_mode, c.home_trig, c.home_dir, c.home_limit_enable, c.home_mode,
+        c.reversed, c.over_current_protect,
+    )
+
+
+def parse_config_data(payload: bytes) -> tuple:
+    """Decode a CONFIG_DATA frame (ConfigDataWire) into (can_id, MotorConfig)."""
+    can_id, home_offset, g0, g1, g2, *rest = struct.unpack("<B" + MOTOR_CONFIG_FMT, payload)
+    return can_id, MotorConfig(home_offset, [g0, g1, g2], *rest)
+
+
 def parse_ack(payload: bytes) -> tuple:
     """Decode an ACK into (acked_type, success, message)."""
     acked_type, success, message = struct.unpack(ACK_FMT, payload)
@@ -320,6 +352,12 @@ def describe_payload(msg_type: int, payload: bytes) -> str:
             f"STEP_TEST_DATA motor {c['can_id']} status={c['status']} "
             f"samples {c['first']}-{c['first'] + len(c['samples'])} of {c['total']}"
         )
+    if t == MsgType.CONFIG_DATA:
+        can_id, config = parse_config_data(payload)
+        return f"CONFIG_DATA motor {can_id}: {config}"
+    if t == MsgType.MOTOR_READING:
+        can_id, t_us, position = parse_motor_reading(payload)
+        return f"MOTOR_READING motor {can_id}: {position:.2f} at {t_us} us"
     return f"{t.name}, {len(payload)} bytes: {payload.hex()}"
 
 
