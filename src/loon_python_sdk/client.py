@@ -20,17 +20,26 @@ from loon_python_sdk.comms import (
     parse_ack,
     parse_arm_telemetry,
     parse_config_data,
+    parse_firmware_info,
     parse_motor_reading,
 )
 from loon_python_sdk.enums import (
     ArmTelemetry,
     MotorConfig,
+    MotorConnectionStatus,
     MotorIds,
     MotorTelemetry,
     MsgType,
     PoseTelemetry,
 )
 from loon_python_sdk.transport import SerialTransport, Transport, WebSocketTransport
+from loon_python_sdk.update import (
+    FirmwarePackage,
+    FirmwareUpdateError,
+    ReconnectError,
+    install_over_usb,
+    install_over_wifi,
+)
 
 
 class Loon5Arm:
@@ -147,6 +156,7 @@ class Loon5Arm:
         if self.transport is None:
             raise RuntimeError("No transport configured for client.")
         deadline = time.monotonic() + timeout
+        self._first_frame.clear()
         self.transport.start(timeout=timeout)
         self.started = True
 
@@ -608,6 +618,106 @@ class Loon5Arm:
     def get_config(self) -> Dict[int, MotorConfig]:
         """Every motor's settings, keyed by CAN id."""
         return {int(m): self.get_motor_config(m) for m in MotorIds}
+
+    # ---- firmware ----
+
+    def get_firmware_version(self, timeout: float = 2.0) -> Optional[str]:
+        """The arm's firmware release, e.g. "1.0.0", or None if it is older than that.
+
+        Sends MsgType.FIRMWARE_INFO_GET (0x05) and waits for FIRMWARE_INFO (0x06).
+
+        Raises:
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            if self._failed_ack(msg_type, payload, MsgType.FIRMWARE_INFO_GET):
+                return (None,)  # doesn't know the command
+            return (parse_firmware_info(payload),) if msg_type == MsgType.FIRMWARE_INFO else None
+
+        return self._request(MsgType.FIRMWARE_INFO_GET, b"", handle, timeout)[0]
+
+    # The arm restarts a second after accepting an update. Reconnecting sooner
+    # would reach the old firmware.
+    RESTART_WAIT_S = 5.0
+    # New firmware that doesn't start properly is replaced by the old after 60 s.
+    RECONNECT_TIMEOUT_S = 90.0
+    # A motor holding still can read a little above 0.
+    MOVING_RPM = 3.0
+
+    def update_firmware(
+        self, package, on_progress: Optional[Callable[[str, float], None]] = None
+    ) -> str:
+        """Install a firmware package (loon-firmware-<version>.zip) over
+        whichever connection this client uses, then reconnect and check that the
+        arm runs it. The arm's settings are kept.
+
+        The arm restarts, so rest it on something first. Takes up to a few
+        minutes; run it on a thread of its own in a GUI, not in an on_telemetry
+        or on_message callback. Don't send other commands meanwhile, except
+        enable_motor(id, False) over WiFi (over USB the connection is closed).
+
+        Over USB this also repairs an arm that doesn't start: call it without
+        start(), which would fail.
+
+        Args:
+            package: Path of the file, or a FirmwarePackage.
+            on_progress: Called with ("installing", 0.0 to 1.0) and then
+                ("restarting", 1.0), on the calling thread.
+
+        Returns:
+            The version the arm runs now.
+
+        Raises:
+            ValueError: The file isn't a firmware package. Nothing was changed.
+            UsbUpdateNeeded: The arm's firmware is too old to update over WiFi.
+            ReconnectError: Installed, but the arm can't be reached any more.
+            FirmwareUpdateError: Anything else. Over WiFi, the arm still has its
+                old firmware. Over USB, try again.
+        """
+        if not isinstance(package, FirmwarePackage):
+            package = FirmwarePackage(package)
+        progress = on_progress or (lambda _stage, _fraction: None)
+
+        def installing(fraction):
+            progress("installing", fraction)
+
+        if isinstance(self.transport, WebSocketTransport):
+            # The arm itself checks that it is standing still.
+            install_over_wifi(self.transport.url, package, installing)
+            self.close()
+        elif isinstance(self.transport, SerialTransport):
+            if self.started and any(
+                m.status == MotorConnectionStatus.ONLINE and abs(m.speed_rpm) > self.MOVING_RPM
+                for m in self.get_arm_telemetry().values()
+            ):
+                raise FirmwareUpdateError("the arm is moving")
+            self.close()
+            install_over_usb(self.transport.port, package, installing)
+        else:
+            raise FirmwareUpdateError("this connection can't update the firmware")
+
+        progress("restarting", 1.0)
+        time.sleep(self.RESTART_WAIT_S)
+        version = self._reconnect()
+        if version != package.version:
+            raise FirmwareUpdateError(
+                f"the arm runs {version or 'its old firmware'}: {package.version} did not start properly"
+            )
+        return version
+
+    def _reconnect(self) -> Optional[str]:
+        """Connects again after a restart; returns the firmware version."""
+        deadline = time.monotonic() + self.RECONNECT_TIMEOUT_S
+        while True:
+            try:
+                self.start(timeout=5.0)
+                return self.get_firmware_version()
+            except Exception as e:  # each transport has its own errors
+                self.close()
+                if time.monotonic() >= deadline:
+                    raise ReconnectError(f"installed, but the arm didn't come back: {e}") from e
+                time.sleep(1.0)
 
     def ping(self) -> None:
         """Send a PING heartbeat request (MsgType.PING / 0x00) to verify link connectivity.

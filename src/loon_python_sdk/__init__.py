@@ -15,6 +15,7 @@ from .enums import (
     TransportType,
 )
 from .transport import SerialTransport, Transport, WebSocketTransport
+from .update import FirmwarePackage, FirmwareUpdateError, ReconnectError, UsbUpdateNeeded
 
 __all__ = [
     "Loon5Arm",
@@ -29,4 +30,8 @@ __all__ = [
     "Transport",
     "WebSocketTransport",
     "SerialTransport",
+    "FirmwarePackage",
+    "FirmwareUpdateError",
+    "UsbUpdateNeeded",
+    "ReconnectError",
 ]

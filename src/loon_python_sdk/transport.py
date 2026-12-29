@@ -69,16 +69,7 @@ class WebSocketTransport(Transport):
             )
         self.url = url
         self._connected = threading.Event()
-        self.ws = websocket.WebSocketApp(
-            url,
-            on_open=self._on_open,
-            on_message=self._on_message,
-            on_error=self._on_error,
-            on_close=self._on_close,
-        )
-        self._thread = threading.Thread(
-            target=self.ws.run_forever, daemon=True, name="WebSocketThread"
-        )
+        self.ws: Optional["websocket.WebSocketApp"] = None
 
     def start(self, timeout: float = 10.0) -> None:
         """Launch background WebSocket thread and block until connected or timeout.
@@ -86,12 +77,28 @@ class WebSocketTransport(Transport):
         Args:
             timeout: Maximum wait time in seconds for the connection handshake.
         """
-        self._thread.start()
+        # Made here rather than once, so a closed transport can be started again.
+        self._connected.clear()
+        self.ws = websocket.WebSocketApp(
+            self.url,
+            on_open=self._on_open,
+            on_message=self._on_message,
+            on_error=self._on_error,
+            on_close=self._on_close,
+        )
+        threading.Thread(
+            target=self.ws.run_forever, daemon=True, name="WebSocketThread"
+        ).start()
         if not self._connected.wait(timeout=timeout):
+            self.ws.close()
             raise RuntimeError(f"could not connect to {self.url}")
 
-    def _on_open(self, _ws) -> None:
+    # A closed connection can still call back after the next one has started.
+
+    def _on_open(self, ws) -> None:
         """Internal callback invoked when WebSocket connection is opened."""
+        if ws is not self.ws:
+            return
         print(f"[connected] {self.url}")
         self._connected.set()
 
@@ -105,18 +112,23 @@ class WebSocketTransport(Transport):
         """Internal callback invoked on WebSocket errors."""
         print(f"[error] {error}")
 
-    def _on_close(self, _ws, status_code, msg) -> None:
+    def _on_close(self, ws, status_code, msg) -> None:
         """Internal callback invoked when WebSocket closes."""
+        if ws is not self.ws:
+            return
         print(f"[closed] {status_code} {msg}")
         self._connected.clear()
 
     def send_bytes(self, data: bytes) -> None:
         """Send raw binary frame over WebSocket as binary opcode."""
+        if self.ws is None:
+            raise RuntimeError("not connected")
         self.ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
 
     def close(self) -> None:
         """Close WebSocket connection and terminate thread."""
-        self.ws.close()
+        if self.ws is not None:
+            self.ws.close()
 
 
 class SerialTransport(Transport):
