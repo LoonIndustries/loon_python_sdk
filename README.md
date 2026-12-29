@@ -2,7 +2,7 @@
 
 Official Python SDK for communicating with and controlling the **Loon Industries robotic arm**.
 
-Python APIs for both **WebSocket (WiFi)** and **Serial (USB)** communication, supporting direct joint angle commands, Cartesian pose control (Inverse Kinematics), motor homing, PID gain configuration, and real-time telemetry streaming.
+Python APIs for both **WebSocket (WiFi)** and **Serial (USB)** communication, supporting direct joint angle commands, Cartesian pose control (Inverse Kinematics), motor homing, motor settings, and real-time telemetry streaming.
 
 ---
 
@@ -11,7 +11,8 @@ Python APIs for both **WebSocket (WiFi)** and **Serial (USB)** communication, su
 - **Dual Transports**: Seamlessly switch between WiFi WebSocket (`ws://...`) and USB Serial (`/dev/ttyUSB0` or `COM3`).
 - **Joint & IK Control**: Command direct joint angles or stream Cartesian end-effector coordinates solved by the on-board IK engine.
 - **Real-Time Telemetry**: Every motor's angle, target, speed, PID gains and CAN state, plus the forward-kinematics end-effector pose, in one snapshot ~5 times a second.
-- **PID Tuning**: Read, apply and save each motor driver's gains, and run step tests sampled every few ms, with rise time, overshoot and settling analysis.
+- **Motor Settings**: Read and change each motor's gains, speed, current and homing with one config object, live or saved on the arm.
+
 ---
 
 ## Installation
@@ -118,40 +119,55 @@ print(t.motors[2].position_deg)  # keyed by CAN id
 
 ---
 
-### 5. Tuning a Motor's PID
+### 5. Motor Settings
 
-The motor drivers (MKS SERVO42D/57D) run the position loop themselves, with integer
-gains 0-1024. Change them carefully: start from the factory defaults (Kp 220, Ki 100,
-Kd 270, Kv 320) and change one gain at a time.
+Each motor's settings are one `MotorConfig`, stored on the ESP32 in `loon_config.json`:
+PID gains, speed and acceleration, working current, homing, and gravity compensation.
 
 ```python
-from loon_python_sdk import Loon5Arm, PidGains, analyze_step
+config = arm.get_motor_config(2)
+print(config.velocity, config.kp)
 
-with Loon5Arm.from_serial("/dev/ttyUSB0") as arm:
-    print(arm.read_pid(2))                       # what the driver is using now
+arm.update_motor_config(2, velocity=300)                       # change it and save it
+arm.update_motor_config(2, kp=260, ki=100, save=False)         # until the ESP32 reboots
+arm.update_motor_config(2, home_speed=50, home_current=600)
 
-    arm.set_pid(2, kp=260, ki=100, kd=300)        # live only, until the motor reboots
-    # The motor moves 15 deg and back. A high speed shows the position loop
-    # rather than the speed ramp.
-    response = arm.step_test(2, step_deg=15, duration_ms=1500, velocity_rpm=1500, accel=240)
-    print(analyze_step(response).summary())
-
-    arm.save_pid(2, PidGains(kp=260, ki=100, kd=300, kv=320))  # applied at every boot
+config.working_current_ma = 1500
+arm.set_motor_config(2, config)                                # replace all of it
+arm.get_config()                                               # all motors, keyed by CAN id
 ```
 
-The ESP32 holds the CAN bus during a step test, so telemetry from the other motors
-pauses; disabling a motor (E-stop) aborts the test.
+Saving stores all of that motor's current settings, including earlier changes
+made with `save=False`. WiFi is set on the arm's web page. This needs firmware
+version 2 or later.
 
 ### 6. Other Motor Commands
 
 ```python
-arm.enable_motor(2, False)          # freewheel (True holds torque)
+arm.enable_motor(2, False)          # freewheel (True holds torque); also cancels homing
 arm.zero_motor(2)                   # current position becomes the motor's zero
-arm.set_working_current(2, 2000)    # operating current limit, mA (stored in the motor)
 arm.home_motor(2)                   # home one motor
+arm.set_angle(2, 20, velocity_rpm=300, accel=100)  # one move at its own speed
 arm.request_telemetry()             # an immediate snapshot instead of waiting ~200 ms
 arm.send_log("calibration start")   # printed on the ESP32's serial console
 ```
+
+Telemetry is too slow to see how a motor responds to a move. `read_position()`
+asks one motor directly, so you can sample it as fast as the connection allows:
+
+```python
+position_deg, time_us = arm.read_position(2)
+```
+
+### Upgrading from 0.0.x
+
+The SDK now only has the arm's basic commands. These were removed:
+
+| Removed | Use instead |
+| --- | --- |
+| `set_pid`, `save_pid`, `set_working_current`, `config_homing` | `update_motor_config(can_id, ...)` |
+| `read_pid` | `get_motor_config(can_id)`, or `kp`/`ki`/`kd`/`kv` in the telemetry |
+| `step_test`, `analyze_step` | `set_angle()` and `read_position()`; the Loon app has a step test |
 
 ## License
 

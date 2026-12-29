@@ -10,36 +10,25 @@ from loon_python_sdk.comms import (
     encode_frame,
     pack_config_set,
     pack_homing_cmd,
-    pack_homing_config,
     pack_joint_angles,
-    pack_motor_current,
     pack_motor_enable,
-    pack_motor_pid,
     pack_motor_jog,
     pack_motor_position,
     pack_motor_read,
     pack_motor_zero,
-    pack_pid_gains,
     pack_pose,
-    pack_step_test,
     parse_ack,
     parse_arm_telemetry,
     parse_config_data,
     parse_motor_reading,
-    parse_pid_gains,
-    parse_step_chunk,
 )
 from loon_python_sdk.enums import (
-    PID_GAIN_MAX,
     ArmTelemetry,
     MotorConfig,
     MotorIds,
     MotorTelemetry,
     MsgType,
-    PidGains,
     PoseTelemetry,
-    StepResponse,
-    StepTestStatus,
 )
 from loon_python_sdk.transport import SerialTransport, Transport, WebSocketTransport
 
@@ -48,7 +37,7 @@ class Loon5Arm:
     """High-level client for communicating with the Loon 5 robotic arm.
 
     Provides high-level commands for joint positioning, Cartesian pose control (IK),
-    homing, motor PID tuning, telemetry tracking, and heartbeat monitoring across
+    homing, motor settings, telemetry tracking, and heartbeat monitoring across
     different communication transports (WebSocket or Serial).
     """
 
@@ -236,9 +225,6 @@ class Loon5Arm:
         # Polling read_position() makes hundreds of these.
         if msg_type == MsgType.MOTOR_READING and not self.show_telemetry:
             return
-        # Step test samples arrive in dozens of chunks; step_test() collects them.
-        if msg_type == MsgType.STEP_TEST_DATA and not self.show_telemetry:
-            return
 
         self.on_message(f"[recv] {describe_payload(msg_type, payload)}")
 
@@ -266,8 +252,9 @@ class Loon5Arm:
 
         Sends MsgType.HOME_ARM (0x26). The ESP32 executes homing in the background:
         Motor 2 (Shoulder) -> Motor 3 (Elbow) -> Motor 4 (Wrist) in order.
-        An immediate ACK indicates the routine started; watch console LOG messages
-        for intermediate motor completion and the final result.
+        The ACK only says whether it started (it fails with "already homing" if
+        it is running). When it ends, the ESP32 sends the LOG message "arm homing
+        complete" or "arm homing failed or cancelled". Disabling a motor cancels it.
         """
         self.send(MsgType.HOME_ARM)
 
@@ -280,32 +267,6 @@ class Loon5Arm:
             can_id: CAN bus identifier of the motor to home (e.g., 2, 3, or 4).
         """
         self.send(MsgType.EXECUTE_HOMING, pack_homing_cmd(can_id))
-
-    def config_homing(
-        self,
-        can_id: int,
-        direction: int,
-        speed: int,
-        mode: int,
-        offset: int,
-        current: int,
-    ) -> None:
-        """Configure homing parameters for a motor before homing is executed.
-
-        Sends MsgType.CONFIG_HOMING (0x24) to program the motor's homing behavior.
-
-        Args:
-            can_id: CAN bus ID of the target motor.
-            direction: Search direction (0 = Clockwise, 1 = Counter-Clockwise).
-            speed: Homing seek speed in RPM (0 to 3000 RPM).
-            mode: Homing mode (0 = origin-switch, 1 = mechanical-limit, 2 = single-lap).
-            offset: Origin offset count from triggered position.
-            current: Zero-return threshold current in mA (for stall/limit detection).
-        """
-        self.send(
-            MsgType.CONFIG_HOMING,
-            pack_homing_config(can_id, direction, speed, mode, offset, current),
-        )
 
     def set_pose(
         self,
@@ -435,36 +396,6 @@ class Loon5Arm:
     ) -> None:
         """Convenience alias for `set_joint_angles()`."""
         self.set_joint_angles(base, shoulder, elbow, wrist, twist, claw)
-
-    def set_pid(
-        self, can_id: int, kp: float, ki: float, kd: float, kv: Optional[float] = None
-    ) -> None:
-        """Change a motor's gains on the fly, until it reboots. Use save_pid()
-        to keep them.
-
-        Sends MsgType.MOTOR_SET_PID (0x22). Gains are integers 0-1024 in the
-        motor driver (MKS defaults: Kp 220, Ki 100, Kd 270, Kv 320).
-
-        Args:
-            can_id: CAN bus identifier of the motor.
-            kp: Proportional gain (stiffness, rise time).
-            ki: Integral gain (removes steady-state error and gravity droop).
-            kd: Derivative gain (damps oscillation and overshoot).
-            kv: Velocity-loop gain; None keeps the motor's current Kv.
-        """
-        self.send(MsgType.MOTOR_SET_PID, pack_motor_pid(can_id, kp, ki, kd, kv))
-
-    def set_working_current(self, can_id: int, milliamps: int) -> None:
-        """Set a motor's operating current limit.
-
-        Sends MsgType.MOTOR_SET_CURRENT (0x27). The motor stores it in its own
-        flash. 42D/28D/35D motors accept up to 3000 mA, 57D up to 5200 mA.
-
-        Args:
-            can_id: CAN bus identifier of the motor.
-            milliamps: Operating current limit in mA.
-        """
-        self.send(MsgType.MOTOR_SET_CURRENT, pack_motor_current(can_id, milliamps))
 
     def enable_motor(self, can_id: int, enabled: bool = True) -> None:
         """Enable or disable drive torque for a motor.
@@ -678,133 +609,6 @@ class Loon5Arm:
         """Every motor's settings, keyed by CAN id."""
         return {int(m): self.get_motor_config(m) for m in MotorIds}
 
-    # ---- PID tuning ----
-
-    def read_pid(self, can_id: int, timeout: float = 2.0) -> PidGains:
-        """Read the gains the motor driver is actually using.
-
-        Sends MsgType.MOTOR_GET_PID (0x28) and waits for PID_REPORT (0x32).
-
-        Raises:
-            RuntimeError: The motor did not respond.
-            TimeoutError: The arm did not reply.
-        """
-
-        def handle(msg_type, payload):
-            error = self._failed_ack(msg_type, payload, MsgType.MOTOR_GET_PID)
-            if error:
-                raise RuntimeError(f"read PID of motor {can_id}: {error}")
-            if msg_type == MsgType.PID_REPORT:
-                g = parse_pid_gains(payload)
-                if g["can_id"] == can_id:
-                    return PidGains(g["kp"], g["ki"], g["kd"], g["kv"])
-            return None
-
-        return self._request(MsgType.MOTOR_GET_PID, bytes([can_id]), handle, timeout)
-
-    def save_pid(self, can_id: int, gains: PidGains, timeout: float = 3.0) -> None:
-        """Apply gains and save them in the ESP32's loon_config.json, so they
-        are applied again at every boot.
-
-        Sends MsgType.MOTOR_SAVE_PID (0x29) and waits for its ACK.
-
-        Raises:
-            ValueError: A gain is outside 0-1024.
-            RuntimeError: The motor or the config save failed.
-            TimeoutError: The arm did not reply.
-        """
-        _check_gains(gains)
-
-        def handle(msg_type, payload):
-            if msg_type != MsgType.ACK:
-                return None
-            acked, ok, text = parse_ack(payload)
-            if acked != MsgType.MOTOR_SAVE_PID:
-                return None
-            if not ok:
-                raise RuntimeError(f"save PID of motor {can_id}: {text}")
-            return True
-
-        self._request(
-            MsgType.MOTOR_SAVE_PID,
-            pack_pid_gains(can_id, gains.kp, gains.ki, gains.kd, gains.kv),
-            handle,
-            timeout,
-        )
-
-    def step_test(
-        self,
-        can_id: int,
-        step_deg: float,
-        duration_ms: int = 1000,
-        velocity_rpm: int = 0,
-        accel: int = 0,
-        return_to_start: bool = True,
-        timeout: Optional[float] = None,
-    ) -> StepResponse:
-        """Move one motor by step_deg and record its position as fast as the
-        CAN bus allows (every few ms, up to 600 samples), for PID tuning.
-
-        The motor moves! The ESP32 holds the CAN bus for the whole capture, so
-        the other motors' telemetry pauses. Disabling a motor (E-stop) aborts it.
-
-        Sends MsgType.STEP_TEST (0x2A); the ESP32 ACKs, runs the test, then
-        sends the samples in several STEP_TEST_DATA (0x33) frames.
-
-        Args:
-            can_id: Motor to test (1-5).
-            step_deg: Move size in joint degrees, relative to where the motor
-                is now; 0 < |step_deg| <= 90.
-            duration_ms: Capture window, 1-5000 ms.
-            velocity_rpm: Move speed; 0 uses the motor's configured speed and
-                acceleration. To see the position loop rather than the speed
-                ramp, use a high speed.
-            accel: Move acceleration (0-255), used only when velocity_rpm is set.
-            return_to_start: Move back to the start position afterwards.
-            timeout: Seconds to wait for the result; default duration + 5 s.
-
-        Returns:
-            The StepResponse. Its status is OK, ABORTED or MOTOR_ERROR; with
-            MOTOR_ERROR or ABORTED it holds the samples taken until then.
-
-        Raises:
-            RuntimeError: The ESP32 refused the test (another one running,
-                bad parameters).
-            TimeoutError: The result did not arrive in time.
-        """
-        if timeout is None:
-            timeout = duration_ms / 1000.0 + 5.0
-        chunks: Dict[int, list] = {}
-
-        def handle(msg_type, payload):
-            error = self._failed_ack(msg_type, payload, MsgType.STEP_TEST)
-            if error:
-                raise RuntimeError(f"step test of motor {can_id}: {error}")
-            if msg_type != MsgType.STEP_TEST_DATA:
-                return None
-            chunk = parse_step_chunk(payload)
-            if chunk["can_id"] != can_id:
-                return None
-            chunks[chunk["first"]] = chunk["samples"]
-            if sum(len(c) for c in chunks.values()) < chunk["total"]:
-                return None
-            samples = [s for first in sorted(chunks) for s in chunks[first]]
-            return StepResponse(
-                can_id=can_id,
-                status=StepTestStatus(chunk["status"]),
-                start_deg=chunk["start_deg"],
-                target_deg=chunk["target_deg"],
-                times_ms=[t_us / 1000.0 for t_us, _ in samples],
-                positions_deg=[p for _, p in samples],
-            )
-
-        return self._request(
-            MsgType.STEP_TEST,
-            pack_step_test(can_id, step_deg, duration_ms, velocity_rpm, accel, return_to_start),
-            handle,
-            timeout,
-        )
-
     def ping(self) -> None:
         """Send a PING heartbeat request (MsgType.PING / 0x00) to verify link connectivity.
 
@@ -817,13 +621,6 @@ class Loon5Arm:
         if self.transport is not None:
             self.transport.close()
             self.started = False
-
-
-def _check_gains(gains: PidGains) -> None:
-    for name in ("kp", "ki", "kd", "kv"):
-        value = getattr(gains, name)
-        if not 0 <= value <= PID_GAIN_MAX:
-            raise ValueError(f"{name}={value} is outside 0-{PID_GAIN_MAX}")
 
 
 class _Waiter:

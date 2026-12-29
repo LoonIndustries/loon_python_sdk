@@ -131,63 +131,6 @@ def pack_motor_zero(can_id):
     return struct.pack("<B", can_id)
 
 
-def pack_motor_pid(can_id, kp, ki, kd, kv=None):
-    """Without kv this is the 13-byte form, which keeps the motor's current Kv."""
-    if kv is None:
-        return struct.pack("<Bfff", can_id, kp, ki, kd)
-    return struct.pack("<Bffff", can_id, kp, ki, kd, kv)
-
-
-# Mirrors PidGainsWire in include/comm.h (MOTOR_SAVE_PID and PID_REPORT).
-PID_GAINS_FMT = "<BHHHH"
-
-
-def pack_pid_gains(can_id, kp, ki, kd, kv):
-    return struct.pack(PID_GAINS_FMT, can_id, int(kp), int(ki), int(kd), int(kv))
-
-
-def parse_pid_gains(payload: bytes) -> dict:
-    can_id, kp, ki, kd, kv = struct.unpack(PID_GAINS_FMT, payload)
-    return {"can_id": can_id, "kp": kp, "ki": ki, "kd": kd, "kv": kv}
-
-
-# Mirrors StepTestCmd in include/comm.h.
-def pack_step_test(can_id, step_deg, duration_ms, velocity_rpm, accel, return_to_start):
-    return struct.pack(
-        "<BfHHBB", can_id, step_deg, duration_ms, velocity_rpm, accel, 1 if return_to_start else 0
-    )
-
-
-# Mirrors StepTestDataWire in include/comm.h: a header, then `count` samples
-# of (uint32 tUs, float positionDeg).
-STEP_DATA_HEADER_FMT = "<BBHHBff"
-STEP_DATA_HEADER_SIZE = struct.calcsize(STEP_DATA_HEADER_FMT)  # 16 bytes
-STEP_SAMPLE_FMT = "<If"
-STEP_SAMPLE_SIZE = struct.calcsize(STEP_SAMPLE_FMT)  # 8 bytes
-
-
-def parse_step_chunk(payload: bytes) -> dict:
-    """Decode one STEP_TEST_DATA frame."""
-    if len(payload) < STEP_DATA_HEADER_SIZE:
-        raise ValueError(f"step data too short ({len(payload)} bytes)")
-    can_id, status, total, first, count, start, target = struct.unpack_from(STEP_DATA_HEADER_FMT, payload)
-    if len(payload) != STEP_DATA_HEADER_SIZE + count * STEP_SAMPLE_SIZE:
-        raise ValueError(f"step data with {count} samples has {len(payload)} bytes")
-    samples = [
-        struct.unpack_from(STEP_SAMPLE_FMT, payload, STEP_DATA_HEADER_SIZE + i * STEP_SAMPLE_SIZE)
-        for i in range(count)
-    ]
-    return {
-        "can_id": can_id,
-        "status": status,
-        "total": total,
-        "first": first,
-        "start_deg": start,
-        "target_deg": target,
-        "samples": samples,  # [(t_us, position_deg), ...]
-    }
-
-
 def pack_motor_read(can_id):
     return struct.pack("<B", can_id)
 
@@ -202,17 +145,6 @@ def pack_motor_position(can_id, degrees, velocity_rpm=0, accel=0):
     return struct.pack("<BfHB", can_id, degrees, velocity_rpm, accel)
 
 
-def pack_motor_current(can_id, milliamps):
-    return struct.pack("<BH", can_id, milliamps)
-
-
-# Mirrors HomingConfig in include/comm.h: canId, direction, speed, mode, offset, current
-# (packed, no padding). Note the firmware's ConfigHoming handler currently hardcodes the
-# CAN-level "trig"/limitEnable fields to 0 -- those aren't exposed over this protocol yet.
-def pack_homing_config(can_id, direction, speed, mode, offset, current):
-    return struct.pack("<BBHBIH", can_id, direction, speed, mode, offset, current)
-
-
 def pack_motor_jog(can_id, target_deg, speed_deg_s):
     """Mirrors MotorJogCmd in include/comm.h."""
     return struct.pack("<Bff", can_id, target_deg, speed_deg_s)
@@ -222,8 +154,8 @@ def pack_homing_cmd(can_id):
     return struct.pack("<B", can_id)
 
 
-MOTOR_STATE_WIRE_FMT = "<BBB6fBH"
-MOTOR_STATE_WIRE_SIZE = struct.calcsize(MOTOR_STATE_WIRE_FMT)  # 30 bytes (trailing `reversed` flag)
+MOTOR_STATE_WIRE_FMT = "<BBB6fHBH"
+MOTOR_STATE_WIRE_SIZE = struct.calcsize(MOTOR_STATE_WIRE_FMT)  # 32 bytes
 ACK_FMT = "<BB32s"
 MOTOR_STATUS_NAMES = {0: "offline", 1: "online", 2: "error"}
 
@@ -235,7 +167,7 @@ def parse_motor_states(payload: bytes) -> list:
     motors = []
     for i in range(count):
         chunk = payload[i * MOTOR_STATE_WIRE_SIZE:(i + 1) * MOTOR_STATE_WIRE_SIZE]
-        can_id, enabled, status, pos, target, speed, kp, ki, kd, reversed_, workingCurrentMa = struct.unpack(MOTOR_STATE_WIRE_FMT, chunk)
+        can_id, enabled, status, pos, target, speed, kp, ki, kd, kv, reversed_, workingCurrentMa = struct.unpack(MOTOR_STATE_WIRE_FMT, chunk)
         motors.append({
             "can_id": can_id,
             "enabled": bool(enabled),
@@ -246,6 +178,7 @@ def parse_motor_states(payload: bytes) -> list:
             "kp": kp,
             "ki": ki,
             "kd": kd,
+            "kv": kv,
             "reversed": bool(reversed_),
             "working_current_ma": workingCurrentMa
         })
@@ -338,20 +271,11 @@ def describe_payload(msg_type: int, payload: bytes) -> str:
                 f"  motor {m['can_id']}: {'enabled' if m['enabled'] else 'disabled'}, "
                 f"{MOTOR_STATUS_NAMES.get(m['status'], m['status'])}, "
                 f"pos={m['position_deg']:.2f} target={m['target_position_deg']:.2f} speed={m['speed_rpm']:.2f} "
-                f"pid=({m['kp']:.3f},{m['ki']:.3f},{m['kd']:.3f})"
+                f"pid=({m['kp']:.0f},{m['ki']:.0f},{m['kd']:.0f},{m['kv']})"
                 f" current={m['working_current_ma']}mA"
                 f"{' REVERSED' if m['reversed'] else ''}"
             )
         return "ARM_TELEMETRY:\n" + "\n".join(lines)
-    if t == MsgType.PID_REPORT:
-        g = parse_pid_gains(payload)
-        return f"PID_REPORT motor {g['can_id']}: kp={g['kp']} ki={g['ki']} kd={g['kd']} kv={g['kv']}"
-    if t == MsgType.STEP_TEST_DATA:
-        c = parse_step_chunk(payload)
-        return (
-            f"STEP_TEST_DATA motor {c['can_id']} status={c['status']} "
-            f"samples {c['first']}-{c['first'] + len(c['samples'])} of {c['total']}"
-        )
     if t == MsgType.CONFIG_DATA:
         can_id, config = parse_config_data(payload)
         return f"CONFIG_DATA motor {can_id}: {config}"
