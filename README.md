@@ -138,8 +138,15 @@ arm.get_config()                                               # all motors, key
 ```
 
 Saving stores all of that motor's current settings, including earlier changes
-made with `save=False`. WiFi is set on the arm's web page. This needs firmware
+made with `save=False`. This needs firmware
 version 2 or later.
+
+The WiFi network the arm joins, from its next restart:
+
+```python
+arm.set_wifi("My network", "password")
+arm.get_wifi()                      # "My network"; the arm doesn't give out the password
+```
 
 ### 6. Other Motor Commands
 

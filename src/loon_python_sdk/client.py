@@ -17,10 +17,12 @@ from loon_python_sdk.comms import (
     pack_motor_read,
     pack_motor_zero,
     pack_pose,
+    pack_wifi_set,
     parse_ack,
     parse_arm_telemetry,
     parse_config_data,
     parse_motor_reading,
+    parse_wifi_data,
 )
 from loon_python_sdk.enums import (
     ArmTelemetry,
@@ -617,6 +619,55 @@ class Loon5Arm:
     def get_config(self) -> Dict[int, MotorConfig]:
         """Every motor's settings, keyed by CAN id."""
         return {int(m): self.get_motor_config(m) for m in MotorIds}
+
+    # ---- WiFi ----
+
+    def get_wifi(self, timeout: float = 2.0) -> str:
+        """The name of the WiFi network the arm is set to join, or "" for
+        none. The arm doesn't give out the password.
+
+        Sends MsgType.WIFI_GET (0x43) and waits for WIFI_DATA (0x45).
+
+        Raises:
+            RuntimeError: The arm's firmware doesn't have this yet.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            error = self._failed_ack(msg_type, payload, MsgType.WIFI_GET)
+            if error:
+                raise RuntimeError(f"get WiFi network: {error}")
+            return parse_wifi_data(payload) if msg_type == MsgType.WIFI_DATA else None
+
+        return self._request(MsgType.WIFI_GET, b"", handle, timeout)
+
+    def set_wifi(self, ssid: str, password: str = "", timeout: float = 3.0) -> None:
+        """Save the WiFi network the arm joins, from its next restart. The arm's
+        own network stays on.
+
+        Sends MsgType.WIFI_SET (0x44) and waits for its ACK.
+
+        Args:
+            ssid: The network's name (2.4 GHz only); "" for none.
+            password: "" for an open network.
+
+        Raises:
+            ValueError: The name or password has an impossible length.
+            RuntimeError: The arm couldn't save it.
+            TimeoutError: The arm did not reply.
+        """
+
+        def handle(msg_type, payload):
+            if msg_type != MsgType.ACK:
+                return None
+            acked, ok, text = parse_ack(payload)
+            if acked != MsgType.WIFI_SET:
+                return None
+            if not ok:
+                raise RuntimeError(f"set WiFi network: {text}")
+            return True
+
+        self._request(MsgType.WIFI_SET, pack_wifi_set(ssid, password), handle, timeout)
 
     # ---- firmware ----
 

@@ -24,6 +24,9 @@ class MsgType(IntEnum):
     CONFIG_GET = 0x40  # one motor's config; ESP32 replies with CONFIG_DATA
     CONFIG_SET = 0x41  # replace one motor's config; ACK
     CONFIG_DATA = 0x42
+    WIFI_GET = 0x43  # ESP32 replies with WIFI_DATA
+    WIFI_SET = 0x44  # the network to join from the next boot; ACK
+    WIFI_DATA = 0x45
 
 
 class TransportType(IntEnum):
