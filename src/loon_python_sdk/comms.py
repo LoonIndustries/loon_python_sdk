@@ -234,12 +234,6 @@ def parse_config_data(payload: bytes) -> tuple:
     return can_id, MotorConfig(home_offset, [g0, g1, g2], *rest)
 
 
-def parse_firmware_info(payload: bytes) -> str:
-    """Decode FirmwareInfoWire (include/comm.h) into the release version."""
-    _protocol_version, version = struct.unpack("<B16s", payload)
-    return version.split(b"\x00", 1)[0].decode(errors="replace")
-
-
 def parse_ack(payload: bytes) -> tuple:
     """Decode an ACK into (acked_type, success, message)."""
     acked_type, success, message = struct.unpack(ACK_FMT, payload)
@@ -282,8 +276,6 @@ def describe_payload(msg_type: int, payload: bytes) -> str:
                 f"{' REVERSED' if m['reversed'] else ''}"
             )
         return "ARM_TELEMETRY:\n" + "\n".join(lines)
-    if t == MsgType.FIRMWARE_INFO:
-        return f"FIRMWARE_INFO {parse_firmware_info(payload)}"
     if t == MsgType.CONFIG_DATA:
         can_id, config = parse_config_data(payload)
         return f"CONFIG_DATA motor {can_id}: {config}"

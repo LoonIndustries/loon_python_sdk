@@ -3,8 +3,7 @@ restarts. Run: python -m unittest discover tests"""
 import base64, hashlib, json, os, socket, struct, sys, tempfile, threading, time, types, unittest, zipfile
 from unittest import mock
 
-from loon_python_sdk import FirmwarePackage, FirmwareUpdateError, Loon5Arm, ReconnectError, UsbUpdateNeeded
-from loon_python_sdk import update
+from loon_python_sdk import FirmwarePackage, FirmwareUpdateError, Loon5Arm, ReconnectError
 from loon_python_sdk.comms import decode_frame, encode_frame
 from loon_python_sdk.enums import MsgType
 from loon_python_sdk.transport import SerialTransport
@@ -12,7 +11,7 @@ from loon_python_sdk.transport import SerialTransport
 FIRMWARE = b"\xe9" + os.urandom(300_000)
 
 
-def make_package(folder, version="1.1.0"):
+def make_package(folder, version=3):
     path = os.path.join(folder, "fw.zip")
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("manifest.json", json.dumps(
@@ -25,16 +24,14 @@ def make_package(folder, version="1.1.0"):
 def answer(msg_type, version):
     if msg_type == MsgType.PING:
         return encode_frame(MsgType.PONG)
-    if msg_type == MsgType.FIRMWARE_INFO_GET:
-        if version is None:
-            return encode_frame(MsgType.ACK, struct.pack("<BB32s", msg_type, 0, b"unknown command"))
-        return encode_frame(MsgType.FIRMWARE_INFO, struct.pack("<B16s", 2, version.encode()))
+    if msg_type == MsgType.STATUS_REQUEST:
+        return encode_frame(MsgType.ARM_TELEMETRY, struct.pack("<IBB7f", 0, 0, version, *[0.0] * 7))
 
 
 class FakeArm:
-    def __init__(self, version="1.0.0"):
-        self.version, self.after = version, "1.1.0"  # after = version once restarted, or "gone"
-        self.blocker, self.has_endpoint, self.reply, self.drop_at = None, True, (200, "installed"), None
+    def __init__(self, version=2):
+        self.version, self.after = version, 3  # after = version once restarted, or "gone"
+        self.blocker, self.reply, self.drop_at = None, (200, "installed"), None
         self.received = b""
         self.clients = []
         self.listen()
@@ -84,9 +81,7 @@ class FakeArm:
             if path == "/ws":
                 return self.websocket(c, f, headers)
             status, text = (200, "ready") if self.blocker is None else (409, self.blocker)
-            if not self.has_endpoint:
-                status, text = 404, "Not found"
-            elif method == "POST":
+            if method == "POST":
                 self.received = f.read(self.drop_at or int(headers["content-length"]))
                 if self.drop_at:
                     c.shutdown(socket.SHUT_RDWR)
@@ -137,8 +132,7 @@ class WifiTest(UpdateCase):
 
     def test_installs_and_reconnects(self):
         progress = []
-        self.assertEqual(self.arm.get_firmware_version(), "1.0.0")
-        self.assertEqual(self.arm.update_firmware(self.package, lambda *a: progress.append(a)), "1.1.0")
+        self.assertEqual(self.arm.update_firmware(self.package, lambda *a: progress.append(a)), 3)
         self.assertEqual(self.fake.received, FIRMWARE)
         fractions = [f for s, f in progress if s == "installing"]
         self.assertEqual(fractions, sorted(fractions))
@@ -147,8 +141,8 @@ class WifiTest(UpdateCase):
         self.assertTrue(self.arm.is_connected())
 
     def test_rolled_back(self):
-        self.fake.after = "1.0.0"
-        with self.assertRaisesRegex(FirmwareUpdateError, "runs 1.0.0: 1.1.0 did not start"):
+        self.fake.after = 2
+        with self.assertRaisesRegex(FirmwareUpdateError, "runs version 2: version 3 did not start"):
             self.arm.update_firmware(self.package)
 
     def test_refused(self):
@@ -159,17 +153,7 @@ class WifiTest(UpdateCase):
         self.fake.blocker, self.fake.reply = None, (400, "Signature Verification Failed")
         with self.assertRaisesRegex(FirmwareUpdateError, "Signature"):
             self.arm.update_firmware(self.package)
-        self.assertEqual(self.arm.get_firmware_version(), "1.0.0")  # still connected
-
-    def test_old_arm_needs_usb(self):
-        self.fake.version = None
-        self.assertIsNone(self.arm.get_firmware_version())
-        self.fake.has_endpoint = False
-        with self.assertRaises(UsbUpdateNeeded):
-            self.arm.update_firmware(self.package)
-        self.fake.has_endpoint, self.fake.blocker = True, update.NEEDS_USB
-        with self.assertRaises(UsbUpdateNeeded):
-            self.arm.update_firmware(self.package)
+        self.arm._request(MsgType.PING, b"", lambda t, _p: t == MsgType.PONG or None, 1)  # still connected
 
     def test_connection_lost_during_upload(self):
         self.fake.drop_at = 50_000
@@ -190,7 +174,7 @@ class WifiTest(UpdateCase):
 
 
 class FakeSerial(SerialTransport):
-    version, is_open = None, False
+    version, is_open = 2, False
 
     def start(self, timeout=10):
         self.is_open = True
@@ -211,7 +195,7 @@ class UsbTest(UpdateCase):
         super().setUp()
         import esptool
         case, self.flashed, self.reset = self, {}, False
-        FakeSerial.version = None
+        FakeSerial.version = 2
         self.transport = FakeSerial("/dev/fake")
         self.arm = Loon5Arm(self.transport, on_message=lambda _m: None)
         self.transport.on_frame_received = self.arm._handle_frame
@@ -230,7 +214,7 @@ class UsbTest(UpdateCase):
                 for i in range(0, len(packed), 0x4000):
                     esp.flash_defl_block(packed[i:i + 0x4000], i, timeout=3)
                 case.flashed[address] = content
-            FakeSerial.version = "1.1.0"
+            FakeSerial.version = 3
 
         def detect_chip(port):
             case.assertFalse(case.transport.is_open, "port still in use")
@@ -247,13 +231,13 @@ class UsbTest(UpdateCase):
     def test_flashes_everything_and_reconnects(self):
         self.arm.start(2)
         progress = []
-        self.assertEqual(self.arm.update_firmware(self.package, lambda *a: progress.append(a)), "1.1.0")
+        self.assertEqual(self.arm.update_firmware(self.package, lambda *a: progress.append(a)), 3)
         self.assertEqual(self.flashed, {0x1000: b"boot" * 1000, 0x10000: FIRMWARE})
         self.assertTrue(self.reset)
         self.assertAlmostEqual(progress[-2][1], 1.0)
 
     def test_repairs_without_start(self):
-        self.assertEqual(self.arm.update_firmware(self.package), "1.1.0")
+        self.assertEqual(self.arm.update_firmware(self.package), 3)
 
     def test_refuses_while_moving(self):
         self.arm.start(2)

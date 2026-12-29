@@ -9,8 +9,6 @@ class MsgType(IntEnum):
     ACK = 0x02
     LOG = 0x03
     STATUS_REQUEST = 0x04  # ESP32 replies with an immediate ARM_TELEMETRY frame
-    FIRMWARE_INFO_GET = 0x05  # ESP32 replies with FIRMWARE_INFO
-    FIRMWARE_INFO = 0x06
     POSE_CMD = 0x10
     JOINT_ANGLES_CMD = 0x11
     MOTOR_ENABLE = 0x20
@@ -78,7 +76,7 @@ class ArmTelemetry:
     those same motor positions, taken at the same instant on the ESP32."""
 
     timestamp_ms: int  # ESP32 millis() when the snapshot was taken
-    firmware_version: int  # of the protocol; see Loon5Arm.get_firmware_version() for the release
+    firmware_version: int
     motors: Dict[int, MotorTelemetry] = field(default_factory=dict)  # keyed by CAN id
     pose: Optional[PoseTelemetry] = None
 

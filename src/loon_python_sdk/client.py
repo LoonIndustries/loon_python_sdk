@@ -20,7 +20,6 @@ from loon_python_sdk.comms import (
     parse_ack,
     parse_arm_telemetry,
     parse_config_data,
-    parse_firmware_info,
     parse_motor_reading,
 )
 from loon_python_sdk.enums import (
@@ -621,22 +620,6 @@ class Loon5Arm:
 
     # ---- firmware ----
 
-    def get_firmware_version(self, timeout: float = 2.0) -> Optional[str]:
-        """The arm's firmware release, e.g. "1.0.0", or None if it is older than that.
-
-        Sends MsgType.FIRMWARE_INFO_GET (0x05) and waits for FIRMWARE_INFO (0x06).
-
-        Raises:
-            TimeoutError: The arm did not reply.
-        """
-
-        def handle(msg_type, payload):
-            if self._failed_ack(msg_type, payload, MsgType.FIRMWARE_INFO_GET):
-                return (None,)  # doesn't know the command
-            return (parse_firmware_info(payload),) if msg_type == MsgType.FIRMWARE_INFO else None
-
-        return self._request(MsgType.FIRMWARE_INFO_GET, b"", handle, timeout)[0]
-
     # The arm restarts a second after accepting an update. Reconnecting sooner
     # would reach the old firmware.
     RESTART_WAIT_S = 5.0
@@ -647,8 +630,8 @@ class Loon5Arm:
 
     def update_firmware(
         self, package, on_progress: Optional[Callable[[str, float], None]] = None
-    ) -> str:
-        """Install a firmware package (loon-firmware-<version>.zip) over
+    ) -> int:
+        """Install a firmware package (loon-firmware.zip) over
         whichever connection this client uses, then reconnect and check that the
         arm runs it. The arm's settings are kept.
 
@@ -670,7 +653,6 @@ class Loon5Arm:
 
         Raises:
             ValueError: The file isn't a firmware package. Nothing was changed.
-            UsbUpdateNeeded: The arm's firmware is too old to update over WiFi.
             ReconnectError: Installed, but the arm can't be reached any more.
             FirmwareUpdateError: Anything else. Over WiFi, the arm still has its
                 old firmware. Over USB, try again.
@@ -702,17 +684,24 @@ class Loon5Arm:
         version = self._reconnect()
         if version != package.version:
             raise FirmwareUpdateError(
-                f"the arm runs {version or 'its old firmware'}: {package.version} did not start properly"
+                f"the arm runs version {version}: version {package.version} did not start properly"
             )
         return version
 
-    def _reconnect(self) -> Optional[str]:
+    def _reconnect(self) -> int:
         """Connects again after a restart; returns the firmware version."""
         deadline = time.monotonic() + self.RECONNECT_TIMEOUT_S
         while True:
             try:
                 self.start(timeout=5.0)
-                return self.get_firmware_version()
+                return self._request(
+                    MsgType.STATUS_REQUEST,
+                    b"",
+                    lambda msg_type, payload: parse_arm_telemetry(payload)["firmware_version"]
+                    if msg_type == MsgType.ARM_TELEMETRY
+                    else None,
+                    timeout=2.0,
+                )
             except Exception as e:  # each transport has its own errors
                 self.close()
                 if time.monotonic() >= deadline:

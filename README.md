@@ -162,22 +162,18 @@ position_deg, time_us = arm.read_position(2)
 ### 7. Updating the Firmware
 
 ```python
-print(arm.get_firmware_version())   # "1.0.0", or None if it is older
-
-arm.update_firmware("loon-firmware-1.1.0.zip",
+arm.update_firmware("loon-firmware.zip",
                     on_progress=lambda stage, fraction: print(stage, f"{fraction:.0%}"))
 ```
 
 This works over WiFi and USB, whichever `arm` is connected with, and keeps the
 arm's settings. The arm restarts, so rest it on something first.
 
-Updating over USB needs `pip install "loon-python-sdk[usb-update]"` and Python
-3.10 or later. An arm older than 1.0.0 raises `UsbUpdateNeeded` over WiFi: update
-it over USB once. If an arm doesn't start any more, repair it over USB, without
+Updating over USB needs Python 3.10 or later. If an arm doesn't start any more, repair it over USB, without
 calling `start()` first:
 
 ```python
-Loon5Arm.from_serial("/dev/ttyUSB0").update_firmware("loon-firmware-1.1.0.zip")
+Loon5Arm.from_serial("/dev/ttyUSB0").update_firmware("loon-firmware.zip")
 ```
 
 ### Upgrading from 0.0.x

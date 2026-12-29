@@ -10,26 +10,20 @@ from urllib.parse import urlsplit
 UPLOAD_CHUNK = 4096
 UPLOAD_TIMEOUT_S = 20.0  # without any progress
 USB_BAUD = 460800
-NEEDS_USB = "needs one update over USB first"  # as the firmware words it
 
 
 class FirmwareUpdateError(RuntimeError):
     """The firmware was not updated, or not that we know of; str() says why."""
 
 
-class UsbUpdateNeeded(FirmwareUpdateError):
-    """This arm has firmware from before 1.0.0, which can't be updated over
-    WiFi. After one update over USB, it can."""
-
-
 class ReconnectError(FirmwareUpdateError):
     """The firmware was installed, but the arm didn't come back on this
     connection. Over WiFi, the computer may have joined another network: rejoin
-    the arm's, then start() again and check get_firmware_version()."""
+    the arm's, then start() again and check the version in the telemetry."""
 
 
 class FirmwarePackage:
-    """A firmware release: loon-firmware-<version>.zip."""
+    """A firmware release: loon-firmware.zip."""
 
     def __init__(self, path):
         """Raises ValueError if the file isn't a complete firmware package."""
@@ -37,7 +31,7 @@ class FirmwarePackage:
         try:
             with zipfile.ZipFile(path) as package:
                 manifest = json.loads(package.read("manifest.json"))
-                self.version: str = manifest["version"]
+                self.version: int = manifest["version"]
                 for name, address in manifest["flash"].items():
                     self.files[name] = (address, package.read(name))
             self.firmware = self.files["firmware.bin"][1]
@@ -73,8 +67,6 @@ def install_over_wifi(ws_url: str, package: FirmwarePackage, on_progress: Callab
     try:
         # Ask first: the arm only answers an upload once all of it has arrived.
         status, text = request("GET")
-        if status == 404 or text == NEEDS_USB:
-            raise UsbUpdateNeeded(f"the arm {NEEDS_USB}")
         if status == 200:
             status, text = request("POST", upload)
     except (OSError, http.client.HTTPException) as e:
@@ -92,7 +84,7 @@ def install_over_usb(port: str, package: FirmwarePackage, on_progress: Callable[
         from serial import SerialException
     except ImportError as e:
         raise ImportError(
-            "esptool 5 is required to update over USB. Run: pip install 'loon-python-sdk[usb-update]'"
+            "updating over USB needs esptool 5, which needs Python 3.10 or later"
         ) from e
 
     total = sum(len(zlib.compress(content, 9)) for _, content in package.files.values())
