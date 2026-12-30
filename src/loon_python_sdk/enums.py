@@ -16,6 +16,8 @@ class MsgType(IntEnum):
     MOTOR_POSITION = 0x23
     EXECUTE_HOMING = 0x25
     HOME_ARM = 0x26
+    STOP_ARM = 0x27  # emergency stop: freezes the arm until RELEASE_STOP; ACK
+    RELEASE_STOP = 0x28  # ACK
     MOTOR_JOG = 0x2D  # run toward a target at a speed; ACK only on failure
     MOTOR_READ = 0x2E  # read a position right now; ESP32 replies with MOTOR_READING
     # All motors + the FK pose in one frame, broadcast every ~200ms.
@@ -38,6 +40,7 @@ class MotorConnectionStatus(IntEnum):
     OFFLINE = 0
     ONLINE = 1
     ERROR = 2
+    STOPPED = 3  # online, but the emergency stop is on
 
 class MotorIds(IntEnum):
     BASE = 1

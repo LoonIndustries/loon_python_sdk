@@ -84,10 +84,10 @@ crawl. For a held stick, jog instead: one command per speed change, and the
 motor runs smoothly toward the target until you stop it.
 
 ```python
-# Run the base toward +180 deg at 45 deg/s. Repeat at least every
+# Run the base toward +172 deg (its limit) at 45 deg/s. Repeat at least every
 # arm.JOG_TIMEOUT_S (0.5 s) while it should keep going: repeats cost no CAN
 # traffic, and the ESP32 stops a jog that isn't refreshed.
-arm.jog(can_id=1, target_deg=180.0, speed_deg_s=45.0)
+arm.jog(can_id=1, target_deg=172.0, speed_deg_s=45.0)
 arm.stop_jog(1)  # decelerate to a stop where it is
 
 # NaN in set_joint_angles leaves that motor alone, e.g. to move only the claw:
@@ -148,7 +148,17 @@ arm.set_wifi("My network", "password")
 arm.get_wifi()                      # "My network"; the arm doesn't give out the password
 ```
 
-### 6. Other Motor Commands
+### 6. Emergency Stop
+
+```python
+arm.emergency_stop()        # every motor stops where it is and holds; homing is cancelled
+arm.clear_emergency_stop()  # until then the arm refuses to move, for every client
+```
+
+This is a software stop: it needs the connection and the ESP32 to work. Keep the
+power switch within reach.
+
+### 7. Other Motor Commands
 
 ```python
 arm.enable_motor(2, False)          # freewheel (True holds torque); also cancels homing
@@ -166,7 +176,7 @@ asks one motor directly, so you can sample it as fast as the connection allows:
 position_deg, time_us = arm.read_position(2)
 ```
 
-### 7. Updating the Firmware
+### 8. Updating the Firmware
 
 ```python
 arm.update_firmware("loon-firmware.zip",

@@ -259,13 +259,14 @@ class Loon5Arm:
         self.transport.send_bytes(frame)
 
     def home_arm(self) -> None:
-        """Execute automated sequential homing of arm motors 2, 3, and 4.
+        """Execute automated sequential homing of arm motors 2, 3, 4, and 1.
 
         Sends MsgType.HOME_ARM (0x26). The ESP32 executes homing in the background:
         Motor 2 (Shoulder) -> Motor 3 (Elbow) -> Motor 4 (Wrist) in order.
         The ACK only says whether it started (it fails with "already homing" if
         it is running). When it ends, the ESP32 sends the LOG message "arm homing
-        complete" or "arm homing failed or cancelled". Disabling a motor cancels it.
+        complete" or "arm homing failed or cancelled". Disabling a motor or
+        emergency_stop() cancels it; home again afterwards.
         """
         self.send(MsgType.HOME_ARM)
 
@@ -383,7 +384,8 @@ class Loon5Arm:
         Sends MsgType.JOINT_ANGLES_CMD (0x11).
 
         Args:
-            base: Base rotation joint angle in degrees (Joint 1).
+            base: Base rotation joint angle in degrees (Joint 1), -172 to 172.
+                The arm refuses the whole command beyond that.
             shoulder: Shoulder pitch joint angle in degrees (Joint 2).
             elbow: Elbow pitch joint angle in degrees (Joint 3).
             wrist: Wrist pitch joint angle in degrees (Joint 4).
@@ -418,6 +420,44 @@ class Loon5Arm:
             enabled: True to engage active torque control, False to freewheel.
         """
         self.send(MsgType.MOTOR_ENABLE, pack_motor_enable(can_id, enabled))
+
+    def emergency_stop(self, timeout: float = 3.0) -> None:
+        """Freeze the arm: every motor stops where it is and keeps holding, and
+        homing is cancelled. The arm then refuses to move, for every connected
+        client, until clear_emergency_stop(). Telemetry shows the motors as
+        STOPPED meanwhile.
+
+        Sends MsgType.STOP_ARM (0x27) and waits for its ACK.
+
+        Raises:
+            RuntimeError: A motor may not have stopped.
+            TimeoutError: The arm did not reply.
+        """
+        self._acked(MsgType.STOP_ARM, "emergency stop", timeout)
+
+    def clear_emergency_stop(self, timeout: float = 3.0) -> None:
+        """Let the arm move again. Nothing moves by itself.
+
+        Sends MsgType.RELEASE_STOP (0x28) and waits for its ACK.
+
+        Raises:
+            RuntimeError: The arm refused.
+            TimeoutError: The arm did not reply.
+        """
+        self._acked(MsgType.RELEASE_STOP, "clear emergency stop", timeout)
+
+    def _acked(self, msg_type: MsgType, what: str, timeout: float) -> None:
+        def handle(received, payload):
+            if received != MsgType.ACK:
+                return None
+            acked, ok, text = parse_ack(payload)
+            if acked != msg_type:
+                return None
+            if not ok:
+                raise RuntimeError(f"{what}: {text}")
+            return True
+
+        self._request(msg_type, b"", handle, timeout)
 
     def zero_motor(self, can_id: int) -> None:
         """Set a motor's current position as its zero.
@@ -721,7 +761,7 @@ class Loon5Arm:
             self.close()
         elif isinstance(self.transport, SerialTransport):
             if self.started and any(
-                m.status == MotorConnectionStatus.ONLINE and abs(m.speed_rpm) > self.MOVING_RPM
+                m.status in (MotorConnectionStatus.ONLINE, MotorConnectionStatus.STOPPED) and abs(m.speed_rpm) > self.MOVING_RPM
                 for m in self.get_arm_telemetry().values()
             ):
                 raise FirmwareUpdateError("the arm is moving")
