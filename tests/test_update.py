@@ -15,7 +15,7 @@ def make_package(folder, version=3):
     path = os.path.join(folder, "fw.zip")
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("manifest.json", json.dumps(
-            {"version": version, "flash": {"bootloader.bin": 0x1000, "firmware.bin": 0x10000}}))
+            {"version": version, "chip": "ESP32-S3", "flash": {"bootloader.bin": 0x0, "firmware.bin": 0x10000}}))
         z.writestr("bootloader.bin", b"boot" * 1000)
         z.writestr("firmware.bin", FIRMWARE)
     return path
@@ -201,7 +201,7 @@ class UsbTest(UpdateCase):
         self.transport.on_frame_received = self.arm._handle_frame
 
         class Chip:
-            CHIP_NAME = "ESP32"
+            CHIP_NAME = "ESP32-S3"
             def __enter__(self): return self
             def __exit__(self, *a): pass
             def change_baud(self, baud): pass
@@ -232,7 +232,7 @@ class UsbTest(UpdateCase):
         self.arm.start(2)
         progress = []
         self.assertEqual(self.arm.update_firmware(self.package, lambda *a: progress.append(a)), 3)
-        self.assertEqual(self.flashed, {0x1000: b"boot" * 1000, 0x10000: FIRMWARE})
+        self.assertEqual(self.flashed, {0x0: b"boot" * 1000, 0x10000: FIRMWARE})
         self.assertTrue(self.reset)
         self.assertAlmostEqual(progress[-2][1], 1.0)
 
@@ -248,7 +248,7 @@ class UsbTest(UpdateCase):
         self.assertEqual(self.flashed, {})
 
     def test_other_chip(self):
-        self.chip.CHIP_NAME = "ESP32-S3"
+        self.chip.CHIP_NAME = "ESP32"
         with self.assertRaisesRegex(FirmwareUpdateError, "not a Loon arm"):
             self.arm.update_firmware(self.package)
         self.assertEqual(self.flashed, {})

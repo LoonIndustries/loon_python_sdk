@@ -73,8 +73,13 @@ arm.close()
 
 ```python
 # Command end-effector pose (x, y, z, roll, pitch, yaw, grip)
-# The ESP32's on-board IK solver computes target joint angles automatically
+# The tool goes there in a straight line; the ESP32's on-board IK solver computes
+# the joint angles along the way. If there is no straight path, the joints turn
+# directly to the pose (straight_only=True refuses the move instead)
 arm.set_pose(x=200.0, y=0.0, z=150.0, roll=0.0, pitch=15.0, yaw=0.0, grip=30.0)
+
+# Change only the height; everything else holds still
+arm.update_pose(z=180.0)
 ```
 
 #### Jogging (gamepads, keyboards)

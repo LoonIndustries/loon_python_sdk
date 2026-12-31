@@ -289,22 +289,43 @@ class Loon5Arm:
         pitch: float = 0.0,
         yaw: float = 0.0,
         grip: float = 0.0,
+        straight_only: bool = False,
     ) -> None:
-        """Command end-effector Cartesian pose using the ESP32 on-board Inverse Kinematics (IK).
+        """Move the tool to a pose in a straight line, using the ESP32's on-board
+        Inverse Kinematics (IK).
 
-        Sends MsgType.POSE_CMD (0x10). The controller's IK solver computes target
-        joint angles to position and orient the gripper tool center point (TCP).
+        Sends MsgType.POSE_CMD (0x10). What is the same as now stays the same on
+        the way, and so does anything that is NaN. If there is no straight path,
+        the joints turn directly to the pose, and the tool may swing widely. The
+        ACK fails, and nothing moves, if the pose is out of reach. Send new poses during a move to steer it.
 
         Args:
             x: Forward Cartesian position from base center.
-            y: Lateral Cartesian position (set to 0.0 to prevent base rotation if wired).
+            y: Lateral Cartesian position.
             z: Vertical Cartesian height position.
             roll: Tool wrist roll angle (degrees).
-            pitch: Tool wrist pitch angle (degrees).
-            yaw: Tool wrist yaw angle (degrees).
+            pitch: Tool angle above horizontal (degrees), in the direction the
+                base faces.
+            yaw: Ignored: the arm can't turn its tool sideways.
             grip: Claw gripper position value (0 = closed, higher = open).
+            straight_only: Refuse the move if there is no straight path, e.g.
+                for a gamepad, where a small step should never be a big swing.
         """
-        self.send(MsgType.POSE_CMD, pack_pose(x, y, z, roll, pitch, yaw, grip))
+        self.send(MsgType.POSE_CMD, pack_pose(x, y, z, roll, pitch, yaw, grip) + bytes([bool(straight_only)]))
+
+    def update_pose(self, straight_only: bool = False, **changes: float) -> None:
+        """Like set_pose(), but only for what should change: update_pose(z=150)
+        moves the tool straight up or down to that height.
+
+        Args:
+            straight_only: As in set_pose().
+            changes: Any of x, y, z, roll, pitch, yaw and grip.
+        """
+        fields = ("x", "y", "z", "roll", "pitch", "yaw", "grip")
+        unknown = set(changes) - set(fields)
+        if unknown:
+            raise TypeError(f"not part of a pose: {', '.join(sorted(unknown))}")
+        self.set_pose(*(changes.get(name, float("nan")) for name in fields), straight_only=straight_only)
 
     def set_angle(self, can_id: int, degrees: float, velocity_rpm: int = 0, accel: int = 0) -> None:
         """Command an individual motor directly to an absolute target angle.

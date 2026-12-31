@@ -32,6 +32,7 @@ class FirmwarePackage:
             with zipfile.ZipFile(path) as package:
                 manifest = json.loads(package.read("manifest.json"))
                 self.version: int = manifest["version"]
+                self.chip: str = manifest["chip"]  # as esptool calls it
                 for name, address in manifest["flash"].items():
                     self.files[name] = (address, package.read(name))
             self.firmware = self.files["firmware.bin"][1]
@@ -93,8 +94,9 @@ def install_over_usb(port: str, package: FirmwarePackage, on_progress: Callable[
     log.set_verbosity("silent")
     try:
         with esptool.detect_chip(port) as rom:
-            if rom.CHIP_NAME != "ESP32":
-                raise FirmwareUpdateError(f"the device on {port} is not a Loon arm ({rom.CHIP_NAME})")
+            if rom.CHIP_NAME != package.chip:
+                raise FirmwareUpdateError(
+                    f"the device on {port} is not a Loon arm: it has an {rom.CHIP_NAME}, not an {package.chip}")
             esp = esptool.run_stub(rom)
             esp.change_baud(USB_BAUD)
             esptool.attach_flash(esp)
